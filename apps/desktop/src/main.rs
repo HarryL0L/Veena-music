@@ -448,13 +448,20 @@ impl Ui {
                     Some(c) if i < c => -1,
                     _ => 1,
                 };
-                let by_word = state == 0 && !l.words.is_empty();
+                // Word by word on the line being sung: with the lyrics' own
+                // word timings, or the line's time shared out by word length.
+                let words = if state == 0 {
+                    word_times(&lyrics.lines, i)
+                } else {
+                    Vec::new()
+                };
+                let by_word = !words.is_empty();
                 let (sung, rest) = if by_word {
-                    let split = l.words.iter().take_while(|w| w.time_ms <= now).count();
-                    let join = |w: &[veena_ffi::LyricWordInfo]| {
-                        w.iter().map(|w| w.text.as_str()).collect::<String>()
-                    };
-                    (join(&l.words[..split]), join(&l.words[split..]))
+                    let word_now = self.position_now() + 100;
+                    let split = words.iter().take_while(|(_, at)| *at <= word_now).count();
+                    let join =
+                        |w: &[(String, u64)]| w.iter().map(|(t, _)| t.as_str()).collect::<String>();
+                    (join(&words[..split]), join(&words[split..]))
                 } else {
                     Default::default()
                 };
@@ -496,6 +503,50 @@ impl Ui {
             .into(),
         );
     }
+}
+
+/// When each word of line `i` is sung: the lyrics' own word timings, or,
+/// for lines timed only as a whole, the line's time shared out by word
+/// length (like the Android app). Empty for untimed or blank lines.
+fn word_times(lines: &[veena_ffi::LyricLineInfo], i: usize) -> Vec<(String, u64)> {
+    let line = &lines[i];
+    let Some(start) = line.time_ms else {
+        return Vec::new();
+    };
+    if !line.words.is_empty() {
+        return line
+            .words
+            .iter()
+            .map(|w| (w.text.clone(), w.time_ms))
+            .collect();
+    }
+    let words: Vec<&str> = line
+        .text
+        .split_inclusive(char::is_whitespace)
+        .filter(|w| !w.trim().is_empty())
+        .collect();
+    if words.is_empty() {
+        return Vec::new();
+    }
+    // A short pause before the next line; long gaps (instrumental breaks)
+    // capped, as the singing does not stretch over them.
+    let next = lines.get(i + 1).and_then(|l| l.time_ms);
+    let end = next
+        .map_or(start + 4000, |n| n.saturating_sub(150))
+        .min(start + 8000)
+        .max(start + 300);
+    let length = |w: &str| w.trim().chars().count().max(1) as u64;
+    let total: u64 = words.iter().map(|w| length(w)).sum();
+    let span = end - start;
+    let mut at = 0;
+    words
+        .into_iter()
+        .map(|w| {
+            let word = (w.to_string(), start + span * at / total);
+            at += length(w);
+            word
+        })
+        .collect()
 }
 
 struct Listener;
@@ -1451,4 +1502,60 @@ fn run_screenshot(window: &AppWindow, file: PathBuf, options: Options) {
             });
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use veena_ffi::{LyricLineInfo, LyricWordInfo};
+
+    fn line(time_ms: Option<u64>, text: &str) -> LyricLineInfo {
+        LyricLineInfo {
+            time_ms,
+            text: text.into(),
+            words: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn lines_timed_as_a_whole_share_their_time_by_word_length() {
+        let lines = [
+            line(Some(1000), "No one can rewrite"),
+            line(Some(3150), "the stars"),
+        ];
+        let words = word_times(&lines, 0);
+        let texts: Vec<&str> = words.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(texts, ["No ", "one ", "can ", "rewrite"]);
+        // 2000 ms (to 150 ms before the next line) over 2 + 3 + 3 + 7 letters.
+        let starts: Vec<u64> = words.iter().map(|(_, at)| *at).collect();
+        assert_eq!(starts, [1000, 1266, 1666, 2066]);
+    }
+
+    #[test]
+    fn word_timings_are_used_when_the_lyrics_have_them() {
+        let mut timed = line(Some(500), "Hello there");
+        timed.words = vec![
+            LyricWordInfo {
+                time_ms: 500,
+                text: "Hello ".into(),
+            },
+            LyricWordInfo {
+                time_ms: 900,
+                text: "there".into(),
+            },
+        ];
+        assert_eq!(
+            word_times(&[timed], 0),
+            [("Hello ".to_string(), 500), ("there".to_string(), 900)]
+        );
+    }
+
+    #[test]
+    fn long_gaps_and_blank_or_untimed_lines() {
+        // A 60 s instrumental gap: the words still fit in 8 s.
+        let lines = [line(Some(0), "a b"), line(Some(60_000), "c")];
+        assert_eq!(word_times(&lines, 0).last().unwrap().1, 4000);
+        assert!(word_times(&[line(Some(0), "   ")], 0).is_empty());
+        assert!(word_times(&[line(None, "untimed")], 0).is_empty());
+    }
 }
