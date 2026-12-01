@@ -163,7 +163,10 @@ fun VeenaScreen(viewModel: PlayerViewModel) {
           CompositionLocalProvider(LocalMiniPlayerSpace provides miniPlayerSpace) {
             val open = collection
             val onHome = !showSettings && open == null && tab == Tab.HOME
-            Box(if (onHome) Modifier.fillMaxSize() else below.fillMaxSize()) {
+            // Home's sky and Settings' top bar (which changes colour as you
+            // scroll) reach up behind the status bar themselves.
+            val edgeToEdge = onHome || showSettings
+            Box(if (edgeToEdge) Modifier.fillMaxSize() else below.fillMaxSize()) {
             when {
                 showSettings -> {
                     BackHandler { showSettings = false }
