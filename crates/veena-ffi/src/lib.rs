@@ -1238,6 +1238,27 @@ mod tests {
     }
 
     #[test]
+    fn logs_say_how_a_song_loads() {
+        let Some((veena, tracks, rx, dir)) = player_with_songs("logs", 1) else {
+            return;
+        };
+        veena.play(tracks, 0);
+        if wait_for(&rx, |_| {}, |s| s.state == PlayState::Playing).is_none() {
+            return eprintln!("skipping: no audio output");
+        }
+        let logs = recent_logs().join("\n");
+        for expected in [
+            "loading Song 0",
+            "audio found in",
+            "audio opened in",
+            "playing after",
+        ] {
+            assert!(logs.contains(expected), "missing {expected:?} in:\n{logs}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn sleep_timer_pauses_at_the_end_of_the_song() {
         let Some((veena, tracks, rx, dir)) = player_with_songs("sleep", 2) else {
             return;

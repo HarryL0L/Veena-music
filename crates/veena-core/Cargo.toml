@@ -11,3 +11,4 @@ async-trait = "0.1.92"
 rand = "0.10.4"
 serde = { version = "1.0.229", features = ["derive"] }
 thiserror = "2.0.21"
+log = "0.4.35"

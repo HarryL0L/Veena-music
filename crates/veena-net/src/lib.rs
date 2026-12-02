@@ -28,7 +28,17 @@ pub fn config() -> ConfigBuilder<AgentScope> {
     Agent::config_builder()
         .tls_config(TlsConfig::builder().root_certs(root_certs()).build())
         .user_agent(USER_AGENT)
+        // A stalled network (weak signal, switching Wi-Fi and mobile data)
+        // fails instead of waiting forever. Per read, not per download, so a
+        // long song can take as long as it needs; streams reconnect and
+        // resume after a failed read.
+        .timeout_resolve(Some(STALL_TIMEOUT / 2))
+        .timeout_connect(Some(STALL_TIMEOUT))
+        .timeout_per_read(Some(STALL_TIMEOUT))
 }
+
+/// How long the network may go silent before a request gives up.
+pub const STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 fn root_certs() -> RootCerts {
     let custom = std::env::var_os("SSL_CERT_FILE")

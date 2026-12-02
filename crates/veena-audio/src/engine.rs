@@ -287,7 +287,16 @@ impl Worker {
                 let generation = self.generation;
                 let loopback = self.loopback.clone();
                 thread::spawn(move || {
+                    let started = Instant::now();
                     let result = decode::open(&stream, cache.map(|c| *c));
+                    match &result {
+                        Ok(_) => {
+                            log::info!(target: "veena_audio", "audio opened in {} ms", started.elapsed().as_millis())
+                        }
+                        Err(e) => {
+                            log::warn!(target: "veena_audio", "audio could not be opened after {} ms: {e}", started.elapsed().as_millis())
+                        }
+                    }
                     let _ = loopback.send(Command::Loaded { generation, result });
                 });
             }
@@ -372,6 +381,7 @@ impl Worker {
                     self.set_state(PlaybackState::Paused);
                 } else if self.state == PlaybackState::Loading {
                     // Still opening: start paused when it is ready.
+                    log::info!(target: "veena_audio", "paused while opening: will start paused");
                     self.play_when_loaded = false;
                 }
             }

@@ -114,7 +114,10 @@ impl HttpReader {
                         self.chunk_size
                     );
                 }
-                Err(e) => return Err(io::Error::other(e)),
+                Err(e) => {
+                    log::warn!(target: "veena_audio", "audio download failed at byte {}: {e}", self.pos);
+                    return Err(io::Error::other(e));
+                }
             }
         };
 
@@ -196,9 +199,13 @@ impl Read for HttpReader {
                     return Ok(n);
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(e),
-                Err(e) if retried => return Err(e),
-                Err(_) => {
+                Err(e) if retried => {
+                    log::warn!(target: "veena_audio", "audio download stopped at byte {}: {e}", self.pos);
+                    return Err(e);
+                }
+                Err(e) => {
                     // A dropped connection mid-stream: reconnect once and resume.
+                    log::info!(target: "veena_audio", "audio download interrupted at byte {} ({e}); reconnecting", self.pos);
                     retried = true;
                     *self.body.get_mut().unwrap() = None;
                 }

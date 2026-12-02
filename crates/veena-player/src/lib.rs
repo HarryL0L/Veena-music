@@ -4,7 +4,7 @@
 //! fire-and-forget; state changes arrive as [`PlayerEvent`]s.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{broadcast, mpsc, oneshot};
 use veena_audio::{AudioEngine, AudioEvent};
@@ -77,6 +77,11 @@ enum Message {
         generation: u64,
         result: Result<Stream, String>,
     },
+    /// The watchdog: is the track started as `generation` still loading?
+    StillLoading {
+        generation: u64,
+        seconds: u64,
+    },
     Audio(AudioEvent),
 }
 
@@ -122,6 +127,7 @@ impl Player {
             awaiting_audio: false,
             autoplay: true,
             pause_at_end: false,
+            load_started: Instant::now(),
             failures: 0,
             state: PlaybackState::Stopped,
             position: Duration::ZERO,
@@ -257,6 +263,8 @@ struct Actor {
     autoplay: bool,
     /// Pause when the current track ends.
     pause_at_end: bool,
+    /// When the current track started loading, for the logs.
+    load_started: Instant,
     /// Consecutive tracks that failed to play, to avoid skipping forever.
     failures: usize,
     state: PlaybackState,
@@ -277,6 +285,14 @@ impl Actor {
     }
 
     fn handle(&mut self, message: Message) {
+        match &message {
+            Message::TogglePause => {
+                log::info!(target: "veena_player", "play/pause pressed ({:?})", self.state)
+            }
+            Message::Pause => log::info!(target: "veena_player", "pause ({:?})", self.state),
+            Message::Play => log::info!(target: "veena_player", "play ({:?})", self.state),
+            _ => {}
+        }
         match message {
             Message::Enqueue(tracks) => {
                 self.queue.extend(tracks);
@@ -346,7 +362,10 @@ impl Actor {
                 PlaybackState::Paused | PlaybackState::Stopped => {}
             },
             Message::Stop => self.halt(),
-            Message::Next => self.advance(true),
+            Message::Next => {
+                log::info!(target: "veena_player", "next");
+                self.advance(true)
+            }
             Message::Previous => {
                 if self.position > RESTART_THRESHOLD && !self.resolving {
                     self.engine.seek(Duration::ZERO);
@@ -377,6 +396,7 @@ impl Actor {
                 self.emit(PlayerEvent::QueueChanged);
             }
             Message::SetPauseAtEnd(on) => {
+                log::info!(target: "veena_player", "sleep timer: pause at the end of the song {}", if on { "on" } else { "off" });
                 self.pause_at_end = on;
                 self.emit(PlayerEvent::QueueChanged);
             }
@@ -398,8 +418,10 @@ impl Actor {
                     return;
                 }
                 self.resolving = false;
+                let took = self.load_started.elapsed().as_millis();
                 match result {
                     Ok(stream) => {
+                        log::info!(target: "veena_player", "audio found in {took} ms: {}", describe(&stream));
                         self.awaiting_audio = true;
                         // Keep network songs for offline listening.
                         let writer = match (&self.cache, &stream.location, self.queue.current()) {
@@ -410,7 +432,24 @@ impl Actor {
                         };
                         self.engine.load(stream, self.autoplay, writer);
                     }
-                    Err(e) => self.track_failed(e),
+                    Err(e) => {
+                        log::warn!(target: "veena_player", "no audio after {took} ms: {e}");
+                        self.track_failed(e)
+                    }
+                }
+            }
+            Message::StillLoading {
+                generation,
+                seconds,
+            } => {
+                if generation == self.generation && self.state == PlaybackState::Loading {
+                    let waiting = if self.resolving {
+                        "waiting for the bricks to find the audio"
+                    } else {
+                        "waiting for the audio to start downloading"
+                    };
+                    let title = self.queue.current().map_or("track", |t| t.title.as_str());
+                    log::warn!(target: "veena_player", "still loading {title} after {seconds} s: {waiting}");
                 }
             }
             Message::Audio(event) => self.on_audio(event),
@@ -427,6 +466,12 @@ impl Actor {
                 if self.awaiting_audio {
                     self.awaiting_audio = false;
                     self.failures = 0;
+                    log::info!(
+                        target: "veena_player",
+                        "{} after {} ms",
+                        if state == PlaybackState::Playing { "playing" } else { "ready, paused" },
+                        self.load_started.elapsed().as_millis()
+                    );
                 }
                 self.set_state(state);
             }
@@ -441,7 +486,9 @@ impl Actor {
                 });
             }
             AudioEvent::TrackEnded => {
+                log::info!(target: "veena_player", "song finished");
                 if self.pause_at_end {
+                    log::info!(target: "veena_player", "sleep timer: pausing at the next song");
                     // The sleep timer: the next track loads, paused.
                     self.pause_at_end = false;
                     self.autoplay = false;
@@ -493,6 +540,16 @@ impl Actor {
         self.awaiting_audio = false;
         self.position = Duration::ZERO;
         self.duration = track.duration;
+        self.load_started = Instant::now();
+        log::info!(
+            target: "veena_player",
+            "loading {} · {} ({} of {}, {})",
+            track.title,
+            track.artist.as_deref().unwrap_or("unknown artist"),
+            index + 1,
+            self.queue.len(),
+            track.id.kind
+        );
         self.engine.stop();
         self.emit(PlayerEvent::TrackChanged {
             index,
@@ -502,9 +559,28 @@ impl Actor {
 
         let loopback = self.loopback.clone();
         let generation = self.generation;
+        // Report a track that keeps loading, saying what it waits for.
+        let watchdog = loopback.clone();
+        tokio::spawn(async move {
+            let mut waited = 0;
+            for step in [15, 15, 30] {
+                tokio::time::sleep(Duration::from_secs(step)).await;
+                waited += step;
+                if watchdog
+                    .send(Message::StillLoading {
+                        generation,
+                        seconds: waited,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
         if let Some(cache) = &self.cache {
             // Saved songs play from the cache, with or without the internet.
             if let Some(stream) = cache.lookup(&track) {
+                log::info!(target: "veena_player", "playing from kept songs");
                 let _ = loopback.send(Message::Resolved {
                     generation,
                     result: Ok(stream),
@@ -565,5 +641,29 @@ impl Actor {
 
     fn emit(&self, event: PlayerEvent) {
         let _ = self.events.send(event);
+    }
+}
+
+/// Where a stream comes from, for the logs: the server's name only, never
+/// the full address, which carries access tokens.
+fn describe(stream: &Stream) -> String {
+    let what = match &stream.location {
+        StreamLocation::File(_) => "a file on this device".to_string(),
+        StreamLocation::Cached(_) => "kept songs".to_string(),
+        StreamLocation::Http { url, .. } => {
+            let host = url
+                .split("://")
+                .nth(1)
+                .unwrap_or(url)
+                .split(['/', '?'])
+                .next()
+                .unwrap_or("");
+            format!("streaming from {host}")
+        }
+    };
+    match (&stream.mime, stream.bitrate) {
+        (Some(mime), Some(rate)) => format!("{what} ({mime}, {} kbit/s)", rate / 1000),
+        (Some(mime), None) => format!("{what} ({mime})"),
+        _ => what,
     }
 }

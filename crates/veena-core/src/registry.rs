@@ -119,10 +119,22 @@ impl SourceRegistry {
         }
         let mut attempts = Vec::new();
         for resolver in resolvers {
-            match resolver.resolve(track).await {
-                Ok(streams) if !streams.is_empty() => return Ok(streams),
-                Ok(_) => attempts.push((resolver.id().to_owned(), "no streams".to_owned())),
-                Err(e) => attempts.push((resolver.id().to_owned(), e.to_string())),
+            let started = std::time::Instant::now();
+            let result = resolver.resolve(track).await;
+            let took = started.elapsed().as_millis();
+            match result {
+                Ok(streams) if !streams.is_empty() => {
+                    log::info!(target: "veena_core", "{} found audio in {took} ms", resolver.id());
+                    return Ok(streams);
+                }
+                Ok(_) => {
+                    log::warn!(target: "veena_core", "{} found no audio ({took} ms); trying the next brick", resolver.id());
+                    attempts.push((resolver.id().to_owned(), "no streams".to_owned()))
+                }
+                Err(e) => {
+                    log::warn!(target: "veena_core", "{} failed after {took} ms: {e}", resolver.id());
+                    attempts.push((resolver.id().to_owned(), e.to_string()))
+                }
             }
         }
         if let [(_, only)] = attempts.as_slice() {
