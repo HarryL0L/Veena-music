@@ -70,7 +70,13 @@ struct Data {
     /// leave them out of recommendations.
     #[serde(default)]
     skips: Vec<Skip>,
+    /// Things searched for, newest first.
+    #[serde(default)]
+    searches: Vec<String>,
 }
+
+/// How many searches are remembered.
+const SEARCHES_KEPT: usize = 30;
 
 pub struct Library {
     path: PathBuf,
@@ -165,6 +171,34 @@ impl Library {
             d.history.clear();
             d.skips.clear();
         });
+    }
+
+    // ------------------------------------------------------------ Searches
+
+    /// Remember a search, newest first; searching again moves it to the top.
+    pub fn record_search(&self, query: &str) {
+        let query = query.trim();
+        if query.is_empty() {
+            return;
+        }
+        self.change(|d| {
+            d.searches.retain(|q| !q.eq_ignore_ascii_case(query));
+            d.searches.insert(0, query.to_owned());
+            d.searches.truncate(SEARCHES_KEPT);
+        });
+    }
+
+    /// Past searches, newest first.
+    pub fn searches(&self) -> Vec<String> {
+        self.read(|d| d.searches.clone())
+    }
+
+    pub fn remove_search(&self, query: &str) {
+        self.change(|d| d.searches.retain(|q| q != query));
+    }
+
+    pub fn clear_searches(&self) {
+        self.change(|d| d.searches.clear());
     }
 
     // ------------------------------------------------------------ Skips
@@ -417,5 +451,31 @@ mod tests {
         assert!(lib.liked().is_empty());
         assert!(path.with_extension("damaged.json").exists());
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn searches_are_remembered_newest_first_and_can_be_removed() {
+        let path = temp_path("searches");
+        let library = Library::open(&path);
+        library.record_search("perfume");
+        library.record_search("  ");
+        library.record_search("lo-fi beats");
+        library.record_search("Perfume"); // again, any case: moves to the top
+        assert_eq!(library.searches(), ["Perfume", "lo-fi beats"]);
+
+        // Kept across restarts.
+        let library = Library::open(&path);
+        assert_eq!(library.searches(), ["Perfume", "lo-fi beats"]);
+
+        library.remove_search("lo-fi beats");
+        assert_eq!(library.searches(), ["Perfume"]);
+        library.clear_searches();
+        assert!(library.searches().is_empty());
+
+        for i in 0..40 {
+            library.record_search(&format!("song {i}"));
+        }
+        assert_eq!(library.searches().len(), SEARCHES_KEPT);
+        assert_eq!(library.searches()[0], "song 39");
     }
 }

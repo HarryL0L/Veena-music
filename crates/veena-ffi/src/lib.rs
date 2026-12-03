@@ -346,6 +346,7 @@ impl Veena {
 
     /// Search every catalog. Blocks; call off the UI thread.
     pub fn search(&self, query: String) -> Result<Vec<TrackInfo>, VeenaError> {
+        self.library.record_search(&query);
         self.wait_for_plugins();
         let results = self.runtime.block_on(async {
             let mut all = Vec::new();
@@ -593,6 +594,25 @@ impl Veena {
 
     pub fn clear_history(&self) {
         self.library.clear_history();
+    }
+
+    /// Remember a search made without [`Self::search`] (offline search of
+    /// kept songs).
+    pub fn remember_search(&self, query: String) {
+        self.library.record_search(&query);
+    }
+
+    /// Past searches, newest first (searching remembers them).
+    pub fn search_history(&self) -> Vec<String> {
+        self.library.searches()
+    }
+
+    pub fn remove_search(&self, query: String) {
+        self.library.remove_search(&query);
+    }
+
+    pub fn clear_search_history(&self) {
+        self.library.clear_searches();
     }
 
     pub fn playlists(&self) -> Vec<PlaylistInfo> {

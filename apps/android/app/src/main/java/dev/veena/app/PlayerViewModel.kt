@@ -77,6 +77,30 @@ class PlayerViewModel(private val hub: PlayerHub, val library: LibraryHub, priva
     private val _search = MutableStateFlow(SearchUiState())
     val search: StateFlow<SearchUiState> = _search.asStateFlow()
 
+    private val _searchHistory = MutableStateFlow(hub.veena.searchHistory())
+    /** Past searches, newest first. */
+    val searchHistory: StateFlow<List<String>> = _searchHistory.asStateFlow()
+
+    /** Search again for a past search. */
+    fun searchAgain(query: String) {
+        onQueryChange(query)
+        search()
+    }
+
+    fun removeSearch(query: String) {
+        _searchHistory.update { it - query }
+        viewModelScope.launch(Dispatchers.IO) { hub.veena.removeSearch(query) }
+    }
+
+    fun clearSearchHistory() {
+        _searchHistory.value = emptyList()
+        viewModelScope.launch(Dispatchers.IO) { hub.veena.clearSearchHistory() }
+    }
+
+    private fun refreshSearchHistory() {
+        _searchHistory.value = hub.veena.searchHistory()
+    }
+
     val player: StateFlow<PlayerState> = hub.state
 
     /** One-off messages for a snackbar. */
@@ -122,6 +146,8 @@ class PlayerViewModel(private val hub: PlayerHub, val library: LibraryHub, priva
             }
             _search.update { it.copy(results = found, searching = false, section = Section.MUSIC) }
             if (found.isEmpty()) _messages.value = UiMessage("No saved songs match \"$query\"")
+            hub.veena.rememberSearch(query)
+            refreshSearchHistory()
             return
         }
         _search.update { it.copy(searching = true) }
@@ -132,6 +158,7 @@ class PlayerViewModel(private val hub: PlayerHub, val library: LibraryHub, priva
                 _messages.value = UiMessage(it.message ?: "Search failed", error = true)
             }
             _search.update { it.copy(searching = false, results = result.getOrDefault(it.results)) }
+            refreshSearchHistory()
         }
     }
 

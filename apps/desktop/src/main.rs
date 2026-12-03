@@ -693,6 +693,21 @@ fn connect(window: &AppWindow, ui: &Rc<RefCell<Ui>>) {
     });
 
     window.on_search(|query| search(query.to_string()));
+    show_search_history(window, &ui.borrow().veena);
+    let (weak, v) = (window.as_weak(), ui.borrow().veena.clone());
+    window.on_forget_search(move |query| {
+        v.remove_search(query.to_string());
+        if let Some(w) = weak.upgrade() {
+            show_search_history(&w, &v);
+        }
+    });
+    let (weak, v) = (window.as_weak(), ui.borrow().veena.clone());
+    window.on_clear_searches(move || {
+        v.clear_search_history();
+        if let Some(w) = weak.upgrade() {
+            show_search_history(&w, &v);
+        }
+    });
     window.on_show_videos(|videos| {
         with_ui(|ui| {
             if let Some(w) = ui.window.upgrade() {
@@ -1106,11 +1121,19 @@ fn search(query: String) {
                         }
                         Err(e) => w.set_search_message(e.to_string().into()),
                     }
+                    show_search_history(&w, &ui.veena);
                     ui.refresh_lists();
                 })
             });
         });
     });
+}
+
+/// Past searches for the Search page, newest first.
+fn show_search_history(w: &AppWindow, veena: &Veena) {
+    let history: Vec<slint::SharedString> =
+        veena.search_history().into_iter().map(Into::into).collect();
+    w.set_search_history(ModelRc::new(VecModel::from(history)));
 }
 
 fn play(ui: &Ui, tracks: Vec<TrackInfo>, index: i32) {

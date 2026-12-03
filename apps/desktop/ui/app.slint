@@ -739,8 +739,47 @@ component HomePage inherits Rectangle {
     }
 }
 
+/// A past search: click to search again, ✕ to forget it.
+component HistoryRow inherits Rectangle {
+    in property <string> query;
+    callback clicked;
+    callback remove;
+    height: 52px;
+    border-radius: 14px;
+    background: area.has-hover || forget.hovered ? Theme.surface-high : transparent;
+    area := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 6px;
+        spacing: 14px;
+        Icon { source: @image-url("icons/history.svg"); tint: Theme.muted; width: 22px; height: 22px; y: (parent.height - self.height) / 2; }
+        Text {
+            text: root.query;
+            color: Theme.on-surface;
+            font-size: 15px;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+        forget := IconButton {
+            y: (parent.height - self.height) / 2;
+            icon: @image-url("icons/close.svg");
+            size: 36px;
+            icon-size: 18px;
+            tint: Theme.muted;
+            clicked => { root.remove(); }
+        }
+    }
+}
+
 component SearchPage inherits Rectangle {
     in property <[Song]> results;
+    in property <[string]> history;
+    callback forget-search(string);
+    callback clear-searches();
     in property <bool> searching;
     in property <bool> videos;
     in property <string> message;
@@ -803,7 +842,32 @@ component SearchPage inherits Rectangle {
             if root.searching: Text { text: "Searching…"; color: Theme.muted; vertical-alignment: center; }
             if !root.searching && root.message != "": Text { text: root.message; color: Theme.muted; vertical-alignment: center; }
         }
-        SongTable {
+        // An empty search box shows what was searched before.
+        if field.text == "" && root.history.length > 0 && !root.searching: VerticalLayout {
+            spacing: 4px;
+            HorizontalLayout {
+                padding-left: 14px;
+                Text {
+                    text: "Recent searches";
+                    color: Theme.accent;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                Chip { label: "Clear all"; clicked => { root.clear-searches(); } }
+            }
+            ListView {
+                for query in root.history: HistoryRow {
+                    query: query;
+                    clicked => {
+                        field.text = query;
+                        root.search(query);
+                    }
+                    remove => { root.forget-search(query); }
+                }
+            }
+        }
+        if !(field.text == "" && root.history.length > 0 && !root.searching): SongTable {
             songs: root.results;
             action(i, a) => { root.action(i, a); }
         }
@@ -2327,6 +2391,7 @@ export component AppWindow inherits Window {
     in property <[Song]> picks-a;
     in property <[Song]> picks-b;
     in property <string> search-text;
+    in property <[string]> search-history;
     in-out property <bool> amb-enabled: true;
     in-out property <int> amb-day: -1;
     in-out property <int> amb-season: -1;
@@ -2382,6 +2447,8 @@ export component AppWindow inherits Window {
     callback clear-history();
     callback set-cache-limit(int);
     callback clear-kept();
+    callback forget-search(string);
+    callback clear-searches();
     /// A song dragged to a new place in a list (5 the open playlist, 6 the queue).
     callback reorder(int, int, int);
     callback theme-changed();
@@ -2474,6 +2541,9 @@ export component AppWindow inherits Window {
                         message: root.search-message;
                         focus-request: root.search-focus;
                         query: root.search-text;
+                        history: root.search-history;
+                        forget-search(q) => { root.forget-search(q); }
+                        clear-searches => { root.clear-searches(); }
                         search(q) => { root.search(q); }
                         show-videos(v) => { root.show-videos(v); }
                         action(i, a) => { root.song-action(0, i, a); }

@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -43,6 +44,7 @@ import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.compositionLocalOf
@@ -284,6 +286,7 @@ class TrackActions(
 @Composable
 private fun SearchScreen(viewModel: PlayerViewModel, actions: TrackActions, onLogs: () -> Unit) {
     val search by viewModel.search.collectAsStateWithLifecycle()
+    val history by viewModel.searchHistory.collectAsStateWithLifecycle()
     val offline = viewModel.settings.collectAsStateWithLifecycle().value.offline
     Column(Modifier.fillMaxSize()) {
         Column(Modifier.padding(horizontal = 16.dp).padding(top = 8.dp, bottom = 8.dp)) {
@@ -319,6 +322,13 @@ private fun SearchScreen(viewModel: PlayerViewModel, actions: TrackActions, onLo
         Box(Modifier.fillMaxSize()) {
             when {
                 search.searching -> LoadingIndicator(Modifier.align(Alignment.Center).size(64.dp))
+                // An empty search box shows what was searched before.
+                search.query.isBlank() && history.isNotEmpty() -> SearchHistory(
+                    history = history,
+                    onSearch = viewModel::searchAgain,
+                    onRemove = viewModel::removeSearch,
+                    onClear = viewModel::clearSearchHistory,
+                )
                 search.results.isEmpty() -> EmptyState(Modifier.align(Alignment.Center))
                 search.shown.isEmpty() -> Text(
                     "No ${search.section.label.lowercase()} found",
@@ -330,6 +340,52 @@ private fun SearchScreen(viewModel: PlayerViewModel, actions: TrackActions, onLo
                         TrackRow(track, actions, onClick = { viewModel.play(index) })
                     }
                 }
+            }
+        }
+    }
+}
+
+/** Past searches: tap to search again, ✕ to forget one, or forget them all. */
+@Composable
+private fun SearchHistory(
+    history: List<String>,
+    onSearch: (String) -> Unit,
+    onRemove: (String) -> Unit,
+    onClear: () -> Unit,
+) {
+    LazyColumn(contentPadding = PaddingValues(bottom = 16.dp + LocalMiniPlayerSpace.current)) {
+        item(key = "header") {
+            Row(
+                Modifier.fillMaxWidth().padding(start = 24.dp, end = 12.dp, top = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "Recent searches",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = onClear) { Text("Clear all") }
+            }
+        }
+        items(history, key = { it }) { query ->
+            ListItem(
+                onClick = { onSearch(query) },
+                leadingContent = {
+                    Icon(
+                        painterResource(R.drawable.ic_history),
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                },
+                trailingContent = {
+                    IconButton(onClick = { onRemove(query) }) {
+                        Icon(painterResource(R.drawable.ic_close), contentDescription = "Remove \"$query\" from recent searches")
+                    }
+                },
+                modifier = Modifier.padding(horizontal = 8.dp).animateItem(),
+            ) {
+                Text(query, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
     }
