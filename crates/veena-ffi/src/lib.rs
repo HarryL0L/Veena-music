@@ -871,6 +871,9 @@ impl Veena {
                 match ask(catalog).await {
                     Ok(tracks) if !tracks.is_empty() => return (Some((name, tracks)), errors),
                     Ok(_) => {}
+                    // A source without artist or album pages (or an old
+                    // version of one) simply has nothing to add.
+                    Err(veena_core::Error::Unsupported { .. }) => {}
                     Err(e) => {
                         log::warn!(target: "veena", "{name}: {e}");
                         errors.push(format!("{name}: {e}"));
@@ -1375,7 +1378,6 @@ mod tests {
         }
     }
 
-    /// Half a second of silence as a WAV file.
     #[test]
     fn bundled_bricks_never_replace_a_newer_download() {
         let dir = std::env::temp_dir().join(format!("veena-bundled-{}", std::process::id()));
@@ -1415,9 +1417,26 @@ mod tests {
         install_bundled_bricks(fresh.display().to_string(), vec![brick("2.0.0")]).unwrap();
         let state = veena_updater::State::load(&fresh).unwrap();
         assert_eq!(state.plugins["music"].version, "2.0.0");
+        // After a rollback to an unknown version ("previous"), the next
+        // bundled brick still replaces it instead of being stuck forever.
+        let stuck = dir.join("stuck");
+        std::fs::create_dir_all(&stuck).unwrap();
+        std::fs::write(
+            stuck.join("state.json"),
+            r#"{"plugins":{"music":{"version":"previous"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(stuck.join("music.js"), "old code").unwrap();
+        install_bundled_bricks(stuck.display().to_string(), vec![brick("0.4.0")]).unwrap();
+        assert!(
+            std::fs::read_to_string(stuck.join("music.js"))
+                .unwrap()
+                .contains("0.4.0")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Half a second of silence as a WAV file.
     fn wav() -> Vec<u8> {
         let (rate, samples) = (8000u32, 4000u32);
         let mut out = b"RIFF".to_vec();

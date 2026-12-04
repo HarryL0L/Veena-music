@@ -88,8 +88,17 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// Compare dotted numeric versions ("1.10.0" > "1.9.2"). Non-numeric parts
-/// compare as text.
+/// compare as text. A version that doesn't start with a number (empty, or
+/// a placeholder like "previous") is older than every real version, so a
+/// brick recorded that way still takes the next update.
 pub fn compare_versions(a: &str, b: &str) -> Ordering {
+    let real = |v: &str| v.starts_with(|c: char| c.is_ascii_digit());
+    match (real(a), real(b)) {
+        (false, false) => return a.cmp(b),
+        (false, true) => return Ordering::Less,
+        (true, false) => return Ordering::Greater,
+        (true, true) => {}
+    }
     let parts = |v: &str| -> Vec<String> { v.split(['.', '-', '+']).map(str::to_owned).collect() };
     let (a, b) = (parts(a), parts(b));
     for i in 0..a.len().max(b.len()) {
@@ -132,6 +141,10 @@ mod tests {
         assert_eq!(compare_versions("1.10.0", "1.9.2"), Ordering::Greater);
         assert_eq!(compare_versions("1.0", "1.0.0"), Ordering::Equal);
         assert_eq!(compare_versions("0.1.1", "0.2.0"), Ordering::Less);
+        // Placeholders never block an update.
+        assert_eq!(compare_versions("0.4.0", "previous"), Ordering::Greater);
+        assert_eq!(compare_versions("previous", "0.0.1"), Ordering::Less);
+        assert_eq!(compare_versions("0.1.0", ""), Ordering::Greater);
     }
 
     #[test]

@@ -231,7 +231,8 @@ fn rollback_in(dir: &Path, id: &str) -> Result<String, UpdateError> {
         let bad = record.version.clone();
         record.rejected.push(bad);
     }
-    record.version = record.previous.take().unwrap_or_else(|| "previous".into());
+    // Unknown: "0" is older than anything, so the next update still comes.
+    record.version = record.previous.take().unwrap_or_else(|| "0".into());
     let restored = record.version.clone();
     state.save(dir)?;
     Ok(restored)
