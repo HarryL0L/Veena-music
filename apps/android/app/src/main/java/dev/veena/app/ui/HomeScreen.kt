@@ -475,8 +475,7 @@ private fun SongCard(
                     if (liked) R.drawable.ic_favorite else R.drawable.ic_favorite_border,
                 ) { actions.onToggleLike(track) },
                 SongAction("Add to playlist…", R.drawable.ic_playlist_add) { actions.onAddToPlaylist(track) },
-                SongAction("Remove from recently played", REMOVE_ICON, onRemove),
-            ),
+            ) + actions.pages(track) + SongAction("Remove from recently played", REMOVE_ICON, onRemove),
             onDismiss = { sheet = false },
         )
     }

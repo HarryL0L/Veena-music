@@ -7,6 +7,8 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -20,6 +22,7 @@ import uniffi.veena_ffi.LyricsInfo
 import uniffi.veena_ffi.PlayerState
 import uniffi.veena_ffi.TrackInfo
 import uniffi.veena_ffi.RepeatMode
+import uniffi.veena_ffi.SearchSuggestion
 import uniffi.veena_ffi.appLog
 
 /** A short message for the snackbar; errors offer a way to the logs. */
@@ -44,6 +47,9 @@ data class SearchUiState(
     val results: List<TrackInfo> = emptyList(),
     val searching: Boolean = false,
     val section: Section = Section.MUSIC,
+    /** Typed since the last search: suggestions show instead of results. */
+    val typing: Boolean = false,
+    val suggestions: List<SearchSuggestion> = emptyList(),
 ) {
     /** The results in the chosen section. */
     val shown: List<TrackInfo> get() = results.filter { sectionOf(it) == section }
@@ -131,12 +137,32 @@ class PlayerViewModel(private val hub: PlayerHub, val library: LibraryHub, priva
         }
     }
 
-    fun onQueryChange(query: String) = _search.update { it.copy(query = query) }
+    private var suggesting: Job? = null
+
+    /** The search box changed: after a short pause, ask for suggestions. */
+    fun onQueryChange(query: String) {
+        _search.update { it.copy(query = query, typing = query.isNotBlank()) }
+        suggesting?.cancel()
+        if (query.isBlank()) return
+        suggesting = viewModelScope.launch {
+            delay(250)
+            val found = if (settings.value.offline) {
+                // Offline: only past searches.
+                _searchHistory.value.filter { it.contains(query.trim(), ignoreCase = true) }.take(8)
+                    .map { SearchSuggestion(it, true) }
+            } else {
+                withContext(Dispatchers.IO) { runCatching { hub.veena.searchSuggestions(query) }.getOrDefault(emptyList()) }
+            }
+            _search.update { if (it.query == query) it.copy(suggestions = found) else it }
+        }
+    }
     fun onSectionChange(section: Section) = _search.update { it.copy(section = section) }
 
     fun search() {
         val query = _search.value.query.trim()
         if (query.isEmpty()) return
+        suggesting?.cancel()
+        _search.update { it.copy(typing = false) }
         if (settings.value.offline) {
             // Offline: look through the songs kept on this device.
             val words = query.lowercase().split(Regex("\\s+"))
@@ -170,6 +196,49 @@ class PlayerViewModel(private val hub: PlayerHub, val library: LibraryHub, priva
         val tracks = _search.value.shown
         hub.send { playSearchResult(tracks, index.toUInt()) }
     }
+
+    /** Write a backup of the library to [uri] (a file the listener chose). */
+    fun backUp(resolver: android.content.ContentResolver, uri: android.net.Uri) {
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val text = library.exportBackup()
+                    resolver.openOutputStream(uri, "wt")!!.use { it.write(text.toByteArray()) }
+                }
+            }
+            _messages.value = result.fold(
+                { UiMessage("Library backed up") },
+                { UiMessage("Couldn't save the backup: ${it.message}", error = true) },
+            )
+        }
+    }
+
+    /** Add the backup at [uri] to the library. */
+    fun restore(resolver: android.content.ContentResolver, uri: android.net.Uri) {
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val text = resolver.openInputStream(uri)!!.use { it.readBytes().decodeToString() }
+                    library.importBackup(text)
+                }
+            }
+            refreshSearchHistory()
+            _messages.value = result.fold(
+                { UiMessage(it) },
+                { UiMessage(it.message ?: "Couldn't restore the backup", error = true) },
+            )
+        }
+    }
+
+    /** An artist's songs, most popular first. Blocks; call off the main thread. */
+    suspend fun artistTracks(name: String, source: String): Result<List<TrackInfo>> =
+        withContext(Dispatchers.IO) { runCatching { hub.veena.artistTracks(name, source) } }
+            .onFailure { runCatching { appLog("[artist] ${it.message}") } }
+
+    /** The songs of an album, in order. */
+    suspend fun albumTracks(title: String, artist: String?, source: String): Result<List<TrackInfo>> =
+        withContext(Dispatchers.IO) { runCatching { hub.veena.albumTracks(title, artist, source) } }
+            .onFailure { runCatching { appLog("[album] ${it.message}") } }
 
     /** Play a list (an album, playlist, liked songs...) from one of its songs. */
     fun playList(tracks: List<TrackInfo>, index: Int = 0) {

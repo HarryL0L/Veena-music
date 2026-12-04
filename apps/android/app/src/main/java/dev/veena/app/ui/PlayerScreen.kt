@@ -11,6 +11,7 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.gestures.Orientation
@@ -114,6 +115,8 @@ fun PlayerScreen(
     liked: Boolean,
     onToggleLike: () -> Unit,
     onAddToPlaylist: () -> Unit,
+    /** The artist's or album's page, opened by tapping its name. */
+    onOpen: (SongList) -> Unit,
     lyrics: LyricsUi,
 ) {
     val currentIndex = player.current?.toInt() ?: return
@@ -218,14 +221,38 @@ fun PlayerScreen(
                                 maxLines = 1,
                                 modifier = Modifier.basicMarquee(),
                             )
-                            Text(
-                                listOfNotNull(shown.artist, shown.album).joinToString(" · "),
-                                style = MaterialTheme.typography.bodyLarge,
-                                color = colors.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.padding(top = 4.dp),
-                            )
+                            // The artist and album open their pages.
+                            Row(Modifier.padding(top = 4.dp)) {
+                                val artistPage = SongList.artistOf(shown)
+                                val albumPage = SongList.albumOf(shown)
+                                shown.artist?.let { name ->
+                                    Text(
+                                        name,
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = colors.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier
+                                            .weight(1f, fill = false)
+                                            .clickable(enabled = artistPage != null, onClickLabel = "Go to artist") { artistPage?.let(onOpen) },
+                                    )
+                                }
+                                if (shown.artist != null && albumPage != null) {
+                                    Text(" · ", style = MaterialTheme.typography.bodyLarge, color = colors.onSurfaceVariant)
+                                }
+                                albumPage?.let { page ->
+                                    Text(
+                                        page.title,
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = colors.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier
+                                            .weight(1f, fill = false)
+                                            .clickable(onClickLabel = "Go to album") { onOpen(page) },
+                                    )
+                                }
+                            }
                         }
                         IconButton(onClick = onAddToPlaylist) {
                             Icon(painterResource(R.drawable.ic_playlist_add), contentDescription = "Add to playlist")

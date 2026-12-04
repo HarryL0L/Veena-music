@@ -64,12 +64,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         recent: veena.history(),
         liked: veena.liked(),
         kept: veena.cached_tracks(),
+        files: Vec::new(),
         state: veena.state(),
         playing_key: None,
         lyrics: None,
         playlists: veena.playlists(),
         open_playlist: None,
         playlist_tracks: Vec::new(),
+        browse: Browse::default(),
         picking: None,
         queue_shown: None,
         lyric_lines: Rc::new(VecModel::default()),
@@ -153,6 +155,8 @@ pub(crate) struct Ui {
     recent: Vec<TrackInfo>,
     liked: Vec<TrackInfo>,
     kept: Vec<TrackInfo>,
+    /// Music files from the chosen folder.
+    files: Vec<TrackInfo>,
     state: PlayerState,
     playing_key: Option<String>,
     lyrics: Option<(String, LyricsInfo)>,
@@ -160,6 +164,8 @@ pub(crate) struct Ui {
     /// The playlist open in the Library, and its songs.
     open_playlist: Option<String>,
     playlist_tracks: Vec<TrackInfo>,
+    /// The artist or album page.
+    browse: Browse,
     /// The song waiting for "Add to playlist".
     picking: Option<TrackInfo>,
     /// What the queue panel shows, to rebuild it only when it changes.
@@ -169,6 +175,17 @@ pub(crate) struct Ui {
     /// The last position the player reported, and when.
     heard_at: (u64, Instant),
     sleep: Option<Sleep>,
+}
+
+/// The artist or album page: its songs, the page to go back to, and a
+/// number that changes with each opening so a slow, older answer is ignored.
+#[derive(Default)]
+struct Browse {
+    tracks: Vec<TrackInfo>,
+    /// The page's picture (an album's cover, or an artist's top song).
+    art: Option<String>,
+    back_to: i32,
+    opened: u64,
 }
 
 /// When the sleep timer pauses playback.
@@ -201,6 +218,8 @@ impl Ui {
             4 => self.picks(),
             5 => self.playlist_tracks.clone(),
             6 => self.state.queue.clone(),
+            7 => self.browse.tracks.clone(),
+            8 => self.files.clone(),
             _ => self.kept.clone(),
         }
     }
@@ -231,6 +250,7 @@ impl Ui {
         Song {
             title: t.title.clone().into(),
             artist: t.artist.clone().unwrap_or_default().into(),
+            album: t.album.clone().unwrap_or_default().into(),
             detail: t.source.clone().into(),
             duration: t.duration_ms.map(clock).unwrap_or_default().into(),
             art: art(t.artwork.as_deref()),
@@ -262,7 +282,11 @@ impl Ui {
         window.set_recent_all(model(&self.recent));
         window.set_liked(model(&self.liked));
         window.set_kept(model(&self.kept));
+        window.set_files(model(&self.files));
         window.set_open_playlist_songs(model(&self.playlist_tracks));
+        window.set_browse_songs(model(&self.browse.tracks));
+        // Pictures arrive later; each refresh shows it once it has.
+        window.set_browse_art(art(self.browse.art.as_deref()));
         window.set_playlists(ModelRc::new(VecModel::from(
             self.playlists
                 .iter()
@@ -621,6 +645,38 @@ fn connect(window: &AppWindow, ui: &Rc<RefCell<Ui>>) {
 
     window.set_theme_mode(settings.theme);
     system_theme::watch(window.as_weak());
+
+    // Your own music files.
+    window.set_music_folder(tidy_path(&expand_home(&settings.music_folder)).into());
+    scan_music(&ui.borrow().veena, window);
+    let weak = window.as_weak();
+    let veena_files = ui.borrow().veena.clone();
+    window.on_set_music_folder(move |path| {
+        let Some(w) = weak.upgrade() else { return };
+        let path = path.trim();
+        if !path.is_empty() {
+            w.set_music_folder(tidy_path(&expand_home(path)).into());
+            ambience_settings(&w).save();
+        }
+        scan_music(&veena_files, &w);
+    });
+    window.on_play_files(|shuffle| {
+        with_ui(|ui| {
+            let tracks = ui.files.clone();
+            if tracks.is_empty() {
+                return;
+            }
+            let start = if shuffle {
+                random_below(tracks.len())
+            } else {
+                0
+            };
+            background(&ui.veena, move |v| {
+                v.set_shuffle(shuffle);
+                v.play(tracks, start);
+            });
+        })
+    });
     let weak = window.as_weak();
     window.on_theme_changed(move || {
         if let Some(w) = weak.upgrade() {
@@ -697,6 +753,13 @@ fn connect(window: &AppWindow, ui: &Rc<RefCell<Ui>>) {
     });
 
     window.on_search(|query| search(query.to_string()));
+    if let Some(found) = latest_backup() {
+        window.set_restore_path(tidy_path(&found).into());
+    }
+    window.on_back_up(|| with_ui(back_up));
+    window.on_restore(|path| with_ui(|ui| restore(ui, path.as_str())));
+    let v = ui.borrow().veena.clone();
+    window.on_typed(move |text| suggest(v.clone(), text.to_string()));
     show_search_history(window, &ui.borrow().veena);
     let (weak, v) = (window.as_weak(), ui.borrow().veena.clone());
     window.on_forget_search(move |query| {
@@ -775,6 +838,11 @@ fn connect(window: &AppWindow, ui: &Rc<RefCell<Ui>>) {
                 }
                 SongAction::RemoveFromQueue => {
                     background(&ui.veena, move |v| v.remove(index as u32));
+                }
+                SongAction::GoToArtist | SongAction::GoToAlbum => {
+                    if let Some(t) = tracks.get(index as usize) {
+                        open_browse(ui, t, action == SongAction::GoToAlbum);
+                    }
                 }
                 SongAction::MoveUp | SongAction::MoveDown => {
                     let to = if action == SongAction::MoveUp {
@@ -967,6 +1035,38 @@ fn connect_library(window: &AppWindow) {
             }
         })
     });
+    window.on_browse_back(|| {
+        with_ui(|ui| {
+            ui.browse.opened += 1;
+            if let Some(w) = ui.window.upgrade() {
+                w.set_page(ui.browse.back_to);
+            }
+        })
+    });
+    window.on_browse_play(|shuffle| {
+        with_ui(|ui| {
+            let tracks = ui.browse.tracks.clone();
+            if tracks.is_empty() {
+                return;
+            }
+            let start = if shuffle {
+                random_below(tracks.len())
+            } else {
+                0
+            };
+            background(&ui.veena, move |v| {
+                v.set_shuffle(shuffle);
+                v.play(tracks, start);
+            });
+        })
+    });
+    window.on_now_artist(|| {
+        with_ui(|ui| {
+            if let Some(t) = ui.current().cloned() {
+                open_browse(ui, &t, false);
+            }
+        })
+    });
     window.on_play_playlist(|shuffle| {
         with_ui(|ui| {
             let tracks = ui.playlist_tracks.clone();
@@ -1065,7 +1165,27 @@ fn ambience_settings(w: &AppWindow) -> AmbienceSettings {
         autoplay: w.get_autoplay(),
         cache_limit: w.get_cache_limit(),
         theme: w.get_theme_mode(),
+        music_folder: w.get_music_folder().to_string(),
     }
+}
+
+/// Read the music folder again (off the window's thread) and show its songs.
+fn scan_music(veena: &Arc<Veena>, w: &AppWindow) {
+    let folder = expand_home(w.get_music_folder().trim());
+    w.set_scanning(true);
+    background(veena, move |v| {
+        v.set_music_folders(vec![folder.to_string_lossy().into_owned()]);
+        let files = v.local_tracks();
+        let _ = slint::invoke_from_event_loop(move || {
+            with_ui(|ui| {
+                ui.files = files;
+                if let Some(w) = ui.window.upgrade() {
+                    w.set_scanning(false);
+                }
+                ui.refresh_lists();
+            })
+        });
+    });
 }
 
 /// Greeting, sky and suggestions for right now.
@@ -1133,11 +1253,224 @@ fn search(query: String) {
     });
 }
 
+// ---------------------------------------------------------------- Backup
+
+/// Where backups go: the Documents folder if there is one, else home.
+fn backup_dir() -> PathBuf {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    let documents = home.join("Documents");
+    if documents.is_dir() { documents } else { home }
+}
+
+/// The newest backup in the usual places, to offer for restoring.
+fn latest_backup() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    [home.join("Documents"), home.join("Downloads"), home]
+        .iter()
+        .filter_map(|dir| std::fs::read_dir(dir).ok())
+        .flatten()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.starts_with("veena-library") && name.ends_with(".json")
+        })
+        .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())
+        .map(|e| e.path())
+}
+
+/// `~/...` with the home folder written out.
+fn expand_home(path: &str) -> PathBuf {
+    match (path.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
+        _ => PathBuf::from(path),
+    }
+}
+
+/// The path as the listener would write it, with `~` for home.
+fn tidy_path(path: &Path) -> String {
+    match std::env::var_os("HOME").map(PathBuf::from) {
+        Some(home) if path.starts_with(&home) => {
+            format!("~/{}", path.strip_prefix(&home).unwrap_or(path).display())
+        }
+        _ => path.display().to_string(),
+    }
+}
+
+fn back_up(ui: &mut Ui) {
+    let Some(w) = ui.window.upgrade() else { return };
+    let date = jiff::ZonedDateTime::now().date();
+    let path = backup_dir().join(format!("veena-library-{date}.json"));
+    match std::fs::write(&path, ui.veena.export_library()) {
+        Ok(()) => {
+            w.set_backup_note(format!("Saved to {}", tidy_path(&path)).into());
+            w.set_restore_path(tidy_path(&path).into());
+        }
+        Err(e) => w.set_backup_note(format!("Couldn't save the backup: {e}").into()),
+    }
+}
+
+fn restore(ui: &mut Ui, path: &str) {
+    let Some(w) = ui.window.upgrade() else { return };
+    let path = expand_home(path.trim());
+    if path.as_os_str().is_empty() {
+        w.set_restore_note("Type the path to a backup file first.".into());
+        return;
+    }
+    let note = match std::fs::read_to_string(&path) {
+        Ok(text) => match ui.veena.import_library(text) {
+            Ok(summary) => {
+                ui.liked = ui.veena.liked();
+                ui.recent = ui.veena.history();
+                ui.reload_playlists();
+                show_search_history(&w, &ui.veena);
+                summary
+            }
+            Err(e) => e.to_string(),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            format!("There's no file at {}.", tidy_path(&path))
+        }
+        Err(e) => format!("Couldn't open {}: {e}", tidy_path(&path)),
+    };
+    w.set_restore_note(note.into());
+}
+
+/// Suggestions for what is being typed, after a short pause so each key
+/// press does not ask the internet. Older answers are dropped.
+fn suggest(veena: Arc<Veena>, text: String) {
+    static TYPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let typed = TYPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let current = move || TYPED.load(std::sync::atomic::Ordering::Relaxed) == typed;
+    let text = text.trim().to_string();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(250));
+        if !current() {
+            return;
+        }
+        let found = if text.is_empty() {
+            Vec::new()
+        } else {
+            veena.search_suggestions(text)
+        };
+        let _ = slint::invoke_from_event_loop(move || {
+            if !current() {
+                return;
+            }
+            with_ui(|ui| {
+                if let Some(w) = ui.window.upgrade() {
+                    let items: Vec<Suggestion> = found
+                        .into_iter()
+                        .map(|s| Suggestion {
+                            text: s.text.into(),
+                            past: s.past,
+                        })
+                        .collect();
+                    w.set_suggestions(ModelRc::new(VecModel::from(items)));
+                }
+            })
+        });
+    });
+}
+
 /// Past searches for the Search page, newest first.
 fn show_search_history(w: &AppWindow, veena: &Veena) {
     let history: Vec<slint::SharedString> =
         veena.search_history().into_iter().map(Into::into).collect();
     w.set_search_history(ModelRc::new(VecModel::from(history)));
+}
+
+/// The first of a song's artists ("A, B & C" gives "A").
+fn main_artist(artist: &str) -> String {
+    artist
+        .split([',', '&'])
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+/// Open the page of a song's artist (or album) and fetch its songs.
+fn open_browse(ui: &mut Ui, track: &TrackInfo, album: bool) {
+    let Some(w) = ui.window.upgrade() else { return };
+    let artist = track
+        .artist
+        .as_deref()
+        .map(main_artist)
+        .filter(|a| !a.is_empty());
+    let (kind, title, subtitle) = if album {
+        let Some(title) = track.album.clone() else {
+            return;
+        };
+        ("Album", title, artist.clone().unwrap_or_default())
+    } else {
+        let Some(name) = artist.clone() else { return };
+        ("Artist", name, String::new())
+    };
+    if w.get_page() != 4 {
+        ui.browse.back_to = w.get_page();
+    }
+    ui.browse.opened += 1;
+    ui.browse.tracks.clear();
+    let opened = ui.browse.opened;
+    w.set_browse_kind(kind.into());
+    w.set_browse_title(title.clone().into());
+    w.set_browse_subtitle(subtitle.into());
+    ui.browse.art = album.then(|| track.artwork.clone()).flatten();
+    w.set_browse_message("".into());
+    w.set_browse_loading(true);
+    w.set_page(4);
+    ui.refresh_lists();
+    let (veena, source) = (ui.veena.clone(), track.source.clone());
+    std::thread::spawn(move || {
+        let result = if album {
+            veena.album_tracks(title, artist, source)
+        } else {
+            veena.artist_tracks(title, source)
+        };
+        let _ = slint::invoke_from_event_loop(move || {
+            with_ui(|ui| {
+                if ui.browse.opened != opened {
+                    return;
+                }
+                let Some(w) = ui.window.upgrade() else { return };
+                w.set_browse_loading(false);
+                match result {
+                    Ok(tracks) => {
+                        if tracks.is_empty() {
+                            w.set_browse_message("No songs found.".into());
+                        }
+                        // An artist page takes its picture from the top song.
+                        if let Some(cover) = tracks.iter().find_map(|t| t.artwork.clone())
+                            && (!album || ui.browse.art.is_none())
+                        {
+                            ui.browse.art = Some(cover);
+                        }
+                        let count = tracks.len();
+                        if count > 0 {
+                            let songs = if count == 1 {
+                                "1 song".to_string()
+                            } else {
+                                format!("{count} songs")
+                            };
+                            let line = if album {
+                                format!("{} · {songs}", w.get_browse_subtitle())
+                                    .trim_start_matches(" · ")
+                                    .to_string()
+                            } else {
+                                songs
+                            };
+                            w.set_browse_subtitle(line.into());
+                        }
+                        ui.browse.tracks = tracks;
+                    }
+                    Err(e) => w.set_browse_message(format!("Couldn't load: {e}").into()),
+                }
+                ui.refresh_lists();
+            })
+        });
+    });
 }
 
 fn play(ui: &Ui, tracks: Vec<TrackInfo>, index: i32) {
@@ -1201,13 +1534,18 @@ fn fetch_art(url: &str) -> Option<Pixels> {
 }
 
 fn fetch_picture(url: &str) -> Option<Pixels> {
-    let mut response = veena_net::agent().get(url).call().ok()?;
-    let bytes = response
-        .body_mut()
-        .with_config()
-        .limit(8 * 1024 * 1024)
-        .read_to_vec()
-        .ok()?;
+    // Covers of the listener's own files are files too.
+    let bytes = if url.starts_with('/') {
+        std::fs::read(url).ok()?
+    } else {
+        let mut response = veena_net::agent().get(url).call().ok()?;
+        response
+            .body_mut()
+            .with_config()
+            .limit(8 * 1024 * 1024)
+            .read_to_vec()
+            .ok()?
+    };
     let picture = image::load_from_memory(&bytes)
         .ok()?
         .thumbnail(480, 480)

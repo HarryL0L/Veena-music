@@ -1,5 +1,7 @@
 package dev.veena.app.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -48,6 +50,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
@@ -81,6 +84,14 @@ fun SettingsScreen(viewModel: PlayerViewModel, onBack: () -> Unit, onLogs: () ->
     var brickNote by remember { mutableStateOf<String?>(null) }
     val scroll = TopAppBarDefaults.exitUntilCollapsedScrollBehavior(rememberTopAppBarState())
     val uriHandler = LocalUriHandler.current
+    val resolver = LocalContext.current.contentResolver
+    // The system's own file picker: the listener chooses where the backup goes.
+    val backUp = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        uri?.let { viewModel.backUp(resolver, it) }
+    }
+    val restore = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        uri?.let { viewModel.restore(resolver, it) }
+    }
 
     Column(Modifier.fillMaxSize().nestedScroll(scroll.nestedScrollConnection)) {
         LargeFlexibleTopAppBar(
@@ -357,6 +368,29 @@ fun SettingsScreen(viewModel: PlayerViewModel, onBack: () -> Unit, onLogs: () ->
                         },
                     )
                 })
+            }
+
+            group("Your library") {
+                listOf<@Composable () -> Unit>(
+                    {
+                        Item(
+                            index = 0, count = 2,
+                            icon = R.drawable.ic_save,
+                            title = "Back up your library",
+                            subtitle = "Liked songs, playlists, history and searches, saved as one file",
+                            onClick = { backUp.launch("veena-library-${java.time.LocalDate.now()}.json") },
+                        )
+                    },
+                    {
+                        Item(
+                            index = 1, count = 2,
+                            icon = R.drawable.ic_restore,
+                            title = "Restore from a backup",
+                            subtitle = "Adds its songs and playlists. Nothing on this phone is removed.",
+                            onClick = { restore.launch(arrayOf("application/json", "application/octet-stream", "text/plain")) },
+                        )
+                    },
+                )
             }
 
             group("About") {

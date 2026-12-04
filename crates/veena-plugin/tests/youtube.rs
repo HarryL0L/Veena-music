@@ -130,15 +130,88 @@ fn respond(request: &Request, seen: &Mutex<Seen>, base: &str) -> (&'static str, 
             let mut seen = seen.lock().unwrap();
             seen.visitor_headers.push(request.header("x-goog-visitor-id").to_owned());
             let query = body["query"].as_str().unwrap_or_default().to_owned();
-            seen.search_bodies.push(body);
+            seen.search_bodies.push(body.clone());
             if query == "nothing" {
                 return ("application/json", json!({"contents": {"tabbedSearchResultsRenderer": {"tabs": [{"tabRenderer": {"content": {"sectionListRenderer": {"contents": [{"itemSectionRenderer": {"contents": [{"messageRenderer": {"text": {"runs": [{"text": "No results"}]}}}]}}]}}}}]}}}).to_string());
+            }
+            if let Some(found) = page_search(&query, body["params"].as_str()) {
+                return ("application/json", found.to_string());
             }
             if query == "changed" {
                 return ("application/json", json!({"responseContext": {}, "somethingNew": {}}).to_string());
             }
             ("application/json", search_response().to_string())
         }
+        ("POST", "/youtubei/v1/music/get_search_suggestions") => {
+            let suggestion = |text: &str| json!({"searchSuggestionRenderer": {
+                "suggestion": {"runs": [{"text": &text[..3], "bold": true}, {"text": &text[3..]}]},
+                "navigationEndpoint": {"searchEndpoint": {"query": text}}
+            }});
+            ("application/json", json!({"contents": [
+                {"searchSuggestionsSectionRenderer": {"contents": [
+                    suggestion("doodle"), suggestion("doodle remix"), suggestion("doodle"),
+                    {"historySuggestionRenderer": {"suggestion": {"runs": [{"text": "dood"}, {"text": "le live"}]}}},
+                ]}},
+                // Songs and artists shown beside the words are not suggestions.
+                {"searchSuggestionsSectionRenderer": {"contents": [row("vid1", "Doodle", &[artist_run("Zachz Winner")], None)]}}
+            ]}).to_string())
+        }
+        ("POST", "/youtubei/v1/browse") if request.body.contains("\"browseId\":\"UCband\"") => ("application/json", json!({
+            "contents": {"singleColumnBrowseResultsRenderer": {"tabs": [{"tabRenderer": {"content": {"sectionListRenderer": {"contents": [
+                {"musicShelfRenderer": {
+                    "title": {"runs": [{"text": "Top songs"}]},
+                    "contents": [row("t1", "Top Hit", &[artist_run("The Band")], Some("3:00"))],
+                    "bottomEndpoint": {"browseEndpoint": {"browseId": "VLOLAKall"}}
+                }},
+                {"musicCarouselShelfRenderer": {"contents": [{"musicTwoRowItemRenderer": {"title": {"runs": [{"text": "Some album"}]}}}]}}
+            ]}}}}]}}
+        }).to_string()),
+        // Some regions get an artist page with videos and no songs.
+        ("POST", "/youtubei/v1/browse") if request.body.contains("\"browseId\":\"UCvideos\"") => {
+            let video = |id: &str, title: &str| json!({"musicTwoRowItemRenderer": {
+                "title": {"runs": [{"text": title}]},
+                "thumbnailRenderer": {"musicThumbnailRenderer": {"thumbnail": {"thumbnails": [
+                    {"url": format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")}
+                ]}}},
+                "navigationEndpoint": {"watchEndpoint": {"videoId": id}}
+            }});
+            ("application/json", json!({"contents": {"sectionListRenderer": {"contents": [
+                {"musicCarouselShelfRenderer": {"contents": [video("v1", "Live at Home"), video("v2", "Official Video")]}},
+                {"musicCarouselShelfRenderer": {"contents": [{"musicTwoRowItemRenderer": {
+                    "title": {"runs": [{"text": "A playlist"}]},
+                    "navigationEndpoint": {"browseEndpoint": {"browseId": "VLPL1"}}
+                }}]}}
+            ]}}}).to_string())
+        }
+        ("POST", "/youtubei/v1/browse") if request.body.contains("\"browseId\":\"VLOLAKall\"") => ("application/json", json!({
+            "contents": {"musicShelfRenderer": {"contents": [
+                row("t1", "Top Hit", &[artist_run("The Band")], Some("3:00")),
+                row("t2", "Deep Cut", &[artist_run("The Band")], Some("5:00")),
+            ]}}
+        }).to_string()),
+        ("POST", "/youtubei/v1/browse") if request.body.contains("\"browseId\":\"MPREb_greatest\"") => ("application/json", json!({
+            "contents": {"twoColumnBrowseResultsRenderer": {
+                "tabs": [{"tabRenderer": {"content": {"sectionListRenderer": {"contents": [{"musicResponsiveHeaderRenderer": {
+                    "title": {"runs": [{"text": "Greatest Hits"}]},
+                    "thumbnail": {"musicThumbnailRenderer": {"thumbnail": {"thumbnails": [
+                        {"url": "https://lh3.googleusercontent.com/cover=w60-h60-l90-rj"},
+                        {"url": "https://lh3.googleusercontent.com/cover=w544-h544-l90-rj"}
+                    ]}}}
+                }}]}}}}],
+                "secondaryContents": {"sectionListRenderer": {"contents": [{"musicShelfRenderer": {"contents": [
+                    // Album rows: no artist, no cover, sometimes a play count.
+                    json!({"musicResponsiveListItemRenderer": {
+                        "flexColumns": [
+                            {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Opener"}]}}},
+                            {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "1.2M plays"}]}}}
+                        ],
+                        "fixedColumns": [{"musicResponsiveListItemFixedColumnRenderer": {"text": {"runs": [{"text": "3:33"}]}}}],
+                        "playlistItemData": {"videoId": "g1"}
+                    }}),
+                    row("g2", "Closer", &[artist_run("The Band")], Some("4:44")),
+                ]}}]}}
+            }}
+        }).to_string()),
         ("POST", "/youtubei/v1/browse") => ("application/json", json!({
             "contents": {"twoColumnBrowseResultsRenderer": {"secondaryContents": {"sectionListRenderer": {"contents": [
                 {"musicShelfRenderer": {"contents": [
@@ -274,6 +347,57 @@ fn row(video: &str, title: &str, details: &[Value], duration: Option<&str>) -> V
         ],
         "playlistItemData": {"videoId": video}
     }})
+}
+
+/// Artist and album searches. Like YouTube Music, a near match ranks below
+/// an exact one only sometimes, so the exact name must be picked.
+fn page_search(query: &str, params: Option<&str>) -> Option<Value> {
+    let page_row = |id: &str, name: &str, page: &str, kind: &str| {
+        json!({"musicResponsiveListItemRenderer": {
+            "flexColumns": [
+                {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": name}]}}},
+                {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": kind}]}}}
+            ],
+            "navigationEndpoint": {"browseEndpoint": {"browseId": id, "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": page}}}}
+        }})
+    };
+    let rows = match (query, params.is_some()) {
+        ("The Band", true) => vec![
+            page_row(
+                "UCtribute",
+                "The Band Tribute",
+                "MUSIC_PAGE_TYPE_ARTIST",
+                "Artist",
+            ),
+            page_row("UCband", "the band", "MUSIC_PAGE_TYPE_ARTIST", "Artist"),
+        ],
+        ("Video Band", true) => vec![page_row(
+            "UCvideos",
+            "Video Band",
+            "MUSIC_PAGE_TYPE_ARTIST",
+            "Artist",
+        )],
+        ("Greatest Hits The Band", true) => vec![
+            page_row(
+                "MPREb_other",
+                "Greatest Hits Live",
+                "MUSIC_PAGE_TYPE_ALBUM",
+                "Album",
+            ),
+            page_row(
+                "MPREb_greatest",
+                "Greatest Hits",
+                "MUSIC_PAGE_TYPE_ALBUM",
+                "Album",
+            ),
+        ],
+        _ => return None,
+    };
+    Some(
+        json!({"contents": {"tabbedSearchResultsRenderer": {"tabs": [{"tabRenderer": {"content": {"sectionListRenderer": {"contents": [
+            {"musicShelfRenderer": {"contents": rows}}
+        ]}}}}]}}}),
+    )
 }
 
 fn search_response() -> Value {
@@ -464,6 +588,62 @@ async fn search_edge_cases() {
     let album = music.playlist("MPREb_1").await.unwrap();
     let titles: Vec<&str> = album.iter().map(|t| t.title.as_str()).collect();
     assert_eq!(titles, ["Album Song One", "Album Song Two"]);
+}
+
+#[tokio::test]
+async fn suggestions_while_typing() {
+    let base = serve(Arc::default());
+    let music = load("youtube-music.js", &base).await;
+    assert_eq!(
+        music.suggestions("doo").await.unwrap(),
+        ["doodle", "doodle remix", "doodle live"]
+    );
+    assert!(music.suggestions(" ").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn artist_and_album_pages() {
+    let base = serve(Arc::default());
+    let music = load("youtube-music.js", &base).await;
+    let titles =
+        |tracks: &[veena_core::Track]| tracks.iter().map(|t| t.title.clone()).collect::<Vec<_>>();
+
+    // The exact artist is picked over a near match, and the page's
+    // "See all" list gives every song, not just the top few.
+    let songs = music.artist("The Band").await.unwrap();
+    assert_eq!(titles(&songs), ["Top Hit", "Deep Cut"]);
+
+    // A page with only videos: they make up the page.
+    let songs = music.artist("Video Band").await.unwrap();
+    assert_eq!(titles(&songs), ["Live at Home", "Official Video"]);
+    assert_eq!(songs[0].artist.as_deref(), Some("Video Band"));
+    assert_eq!(
+        songs[0].artwork.as_deref(),
+        Some("https://i.ytimg.com/vi/v1/hq720.jpg")
+    );
+
+    // No artist page: a song search, keeping only that artist's songs.
+    let songs = music.artist("singer b").await.unwrap();
+    assert_eq!(titles(&songs), ["Duet"]);
+    assert_eq!(music.artist("  ").await.unwrap(), vec![]);
+
+    // Album rows lack the artist and cover; they come from the album.
+    let songs = music
+        .album("Greatest Hits", Some("The Band"))
+        .await
+        .unwrap();
+    assert_eq!(titles(&songs), ["Opener", "Closer"]);
+    assert_eq!(songs[0].artist.as_deref(), Some("The Band"));
+    assert_eq!(songs[0].album.as_deref(), Some("Greatest Hits"));
+    assert_eq!(songs[0].duration, Some(std::time::Duration::from_secs(213)));
+    assert_eq!(
+        songs[1].artwork.as_deref(),
+        Some("https://lh3.googleusercontent.com/cover=w800-h800-l90-rj")
+    );
+
+    // No album page: songs from a search whose album matches.
+    let songs = music.album("Doodle - Single", None).await.unwrap();
+    assert_eq!(titles(&songs), ["Doodle"]);
 }
 
 #[tokio::test]

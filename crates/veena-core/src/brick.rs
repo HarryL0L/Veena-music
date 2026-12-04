@@ -26,6 +26,28 @@ pub trait Catalog: Send + Sync {
         })
     }
 
+    /// Searches to suggest while `query` is being typed, best first.
+    async fn suggestions(&self, _query: &str) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    /// An artist's songs, most popular first, found by name.
+    async fn artist(&self, _name: &str) -> Result<Vec<Track>> {
+        Err(Error::Unsupported {
+            source_id: self.id().to_owned(),
+            operation: "artist pages",
+        })
+    }
+
+    /// The songs of an album, in order, found by its title and (if known)
+    /// its artist.
+    async fn album(&self, _title: &str, _artist: Option<&str>) -> Result<Vec<Track>> {
+        Err(Error::Unsupported {
+            source_id: self.id().to_owned(),
+            operation: "album pages",
+        })
+    }
+
     /// Songs that go well after `track`, best first (a "radio" for it).
     async fn related(&self, _track: &Track) -> Result<Vec<Track>> {
         Err(Error::Unsupported {

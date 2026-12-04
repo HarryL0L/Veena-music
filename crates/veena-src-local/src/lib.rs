@@ -15,8 +15,10 @@ pub const EXTENSIONS: &[&str] = &[
 /// Music files from folders on this device.
 #[derive(Debug, Default)]
 pub struct LocalSource {
-    roots: Vec<PathBuf>,
+    roots: RwLock<Vec<PathBuf>>,
     tracks: RwLock<Vec<Track>>,
+    /// Where pictures embedded in files are saved, so apps can show them.
+    covers: Option<PathBuf>,
 }
 
 impl LocalSource {
@@ -28,16 +30,43 @@ impl LocalSource {
     /// Create a source over the given folders and scan them.
     pub fn new(roots: impl IntoIterator<Item = PathBuf>) -> Self {
         let source = Self {
-            roots: roots.into_iter().collect(),
-            tracks: RwLock::default(),
+            roots: RwLock::new(roots.into_iter().collect()),
+            ..Self::default()
         };
         source.rescan();
         source
     }
 
+    /// A source with no folders yet that saves embedded cover pictures in
+    /// `covers`.
+    pub fn with_covers(covers: PathBuf) -> Self {
+        Self {
+            covers: Some(covers),
+            ..Self::default()
+        }
+    }
+
+    /// Look in these folders (or files) from now on. Returns the number of
+    /// tracks found.
+    pub fn set_roots(&self, roots: impl IntoIterator<Item = PathBuf>) -> usize {
+        *self.roots.write().unwrap() = roots.into_iter().collect();
+        self.rescan()
+    }
+
+    /// The folders (or files) being looked in.
+    pub fn roots(&self) -> Vec<PathBuf> {
+        self.roots.read().unwrap().clone()
+    }
+
     /// Re-read all folders. Returns the number of tracks found.
     pub fn rescan(&self) -> usize {
-        let tracks = scan(&self.roots);
+        let roots = self.roots();
+        let mut tracks = scan(&roots);
+        if let Some(covers) = &self.covers {
+            for track in &mut tracks {
+                track.artwork = cover_for(Path::new(&track.id.id), track, covers);
+            }
+        }
         let count = tracks.len();
         *self.tracks.write().unwrap() = tracks;
         count
@@ -83,6 +112,68 @@ impl LocalSource {
             .and_then(|e| e.to_str())
             .is_some_and(|e| EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
     }
+}
+
+/// Cover art for a file: a picture inside it (saved once per album folder
+/// under `covers`, so songs of that album without one share it), else a
+/// `cover.jpg`-style picture next to it.
+fn cover_for(path: &Path, track: &Track, covers: &Path) -> Option<String> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    match &track.album {
+        Some(album) => (album, path.parent()).hash(&mut hasher),
+        None => path.hash(&mut hasher),
+    }
+    let saved = covers.join(format!("{:016x}.img", hasher.finish()));
+    if saved.is_file() {
+        return Some(saved.to_string_lossy().into_owned());
+    }
+    let embedded = lofty::read_from_path(path).ok().and_then(|file| {
+        let tag = file.primary_tag().or_else(|| file.first_tag())?;
+        let picture = tag
+            .get_picture_type(lofty::picture::PictureType::CoverFront)
+            .or_else(|| tag.pictures().first())?;
+        Some(picture.data().to_vec())
+    });
+    if let Some(bytes) = embedded
+        && std::fs::create_dir_all(covers).is_ok()
+        && std::fs::write(&saved, bytes).is_ok()
+    {
+        return Some(saved.to_string_lossy().into_owned());
+    }
+    let folder = path.parent()?;
+    [
+        "cover", "folder", "front", "album", "Cover", "Folder", "Front", "Album",
+    ]
+    .iter()
+    .flat_map(|name| ["jpg", "jpeg", "png"].map(|ext| folder.join(format!("{name}.{ext}"))))
+    .find(|p| p.is_file())
+    .map(|p| p.to_string_lossy().into_owned())
+}
+
+/// The names in an artist credit like "A, B & C feat. D", lowercased.
+fn credited(artist: &str) -> Vec<String> {
+    let mut names = vec![artist.to_lowercase()];
+    let mut rest = artist.to_lowercase();
+    for sep in [
+        " feat. ",
+        " ft. ",
+        " featuring ",
+        " & ",
+        " and ",
+        " x ",
+        ", ",
+        "; ",
+        " / ",
+    ] {
+        rest = rest.replace(sep, "\n");
+    }
+    names.extend(
+        rest.split('\n')
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()),
+    );
+    names
 }
 
 /// Find and read every audio file under `roots`, sorted by path.
@@ -137,6 +228,49 @@ impl Catalog for LocalSource {
             .cloned()
             .collect())
     }
+
+    /// Every file credited to this artist.
+    async fn artist(&self, name: &str) -> Result<Vec<Track>> {
+        let wanted = name.trim().to_lowercase();
+        let tracks = self.tracks.read().unwrap();
+        Ok(tracks
+            .iter()
+            .filter(|t| {
+                t.artist
+                    .as_deref()
+                    .is_some_and(|a| credited(a).contains(&wanted))
+            })
+            .cloned()
+            .collect())
+    }
+
+    /// The files of one album, in folder order.
+    async fn album(&self, title: &str, artist: Option<&str>) -> Result<Vec<Track>> {
+        let wanted = title.trim().to_lowercase();
+        let by = artist.map(|a| a.trim().to_lowercase());
+        let tracks = self.tracks.read().unwrap();
+        let same_album = |t: &&Track| {
+            t.album
+                .as_deref()
+                .is_some_and(|a| a.trim().to_lowercase() == wanted)
+        };
+        let found: Vec<Track> = tracks
+            .iter()
+            .filter(same_album)
+            .filter(|t| match (&by, t.artist.as_deref()) {
+                (Some(by), Some(a)) => credited(a).contains(by),
+                _ => true,
+            })
+            .cloned()
+            .collect();
+        // A compilation credits each song to someone else: then the
+        // album title alone decides.
+        Ok(if found.is_empty() {
+            tracks.iter().filter(same_album).cloned().collect()
+        } else {
+            found
+        })
+    }
 }
 
 #[async_trait]
@@ -183,6 +317,108 @@ mod tests {
         let all = block_on(source.search(""));
         assert_eq!(all.unwrap().len(), 2);
 
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A short silent WAV with tags and, optionally, a cover picture.
+    fn tagged(path: &Path, title: &str, artist: &str, album: &str, cover: Option<&[u8]>) {
+        use lofty::config::WriteOptions;
+        use lofty::picture::{MimeType, Picture, PictureType};
+        use lofty::tag::{Tag, TagType};
+        let samples = 800u32;
+        let mut wav = Vec::new();
+        wav.extend(b"RIFF");
+        wav.extend((36 + samples * 2).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend(1u16.to_le_bytes()); // PCM
+        wav.extend(1u16.to_le_bytes()); // mono
+        wav.extend(8000u32.to_le_bytes());
+        wav.extend(16000u32.to_le_bytes());
+        wav.extend(2u16.to_le_bytes());
+        wav.extend(16u16.to_le_bytes());
+        wav.extend(b"data");
+        wav.extend((samples * 2).to_le_bytes());
+        wav.extend(vec![0u8; samples as usize * 2]);
+        std::fs::write(path, wav).unwrap();
+
+        let mut tag = Tag::new(TagType::Id3v2);
+        tag.set_title(title.into());
+        tag.set_artist(artist.into());
+        tag.set_album(album.into());
+        if let Some(bytes) = cover {
+            tag.push_picture(
+                Picture::unchecked(bytes.to_vec())
+                    .pic_type(PictureType::CoverFront)
+                    .mime_type(MimeType::Png)
+                    .build(),
+            );
+        }
+        tag.save_to_path(path, WriteOptions::default()).unwrap();
+    }
+
+    #[test]
+    fn artist_and_album_pages_with_covers() {
+        let dir = std::env::temp_dir().join(format!("veena-local-pages-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("music/b")).unwrap();
+        let music = dir.join("music");
+        let png = b"\x89PNG fake picture";
+        tagged(&music.join("1.wav"), "Dawn", "Asha", "Ragas", Some(png));
+        tagged(&music.join("2.wav"), "Dusk", "Asha", "Ragas", None);
+        tagged(&music.join("3.wav"), "Duet", "Ravi & Asha", "Duets", None);
+        tagged(&music.join("b/4.wav"), "Solo", "Ravi", "Solos", None);
+        std::fs::write(music.join("b/cover.jpg"), b"jpeg").unwrap();
+
+        let source = LocalSource::with_covers(dir.join("covers"));
+        assert_eq!(source.tracks().len(), 0, "no folders yet");
+        assert_eq!(source.set_roots([music.clone()]), 4);
+
+        let titles = |tracks: Vec<Track>| tracks.into_iter().map(|t| t.title).collect::<Vec<_>>();
+        let asha = block_on(source.artist("asha")).unwrap();
+        assert_eq!(titles(asha), ["Dawn", "Dusk", "Duet"]);
+        let ragas = block_on(source.album("Ragas", Some("Asha"))).unwrap();
+        assert_eq!(titles(ragas.clone()), ["Dawn", "Dusk"]);
+        // Credited to someone else: the album title alone decides.
+        let duets = block_on(source.album("duets", Some("Someone"))).unwrap();
+        assert_eq!(titles(duets), ["Duet"]);
+
+        // The picture inside the first file is saved once for the album.
+        let cover = ragas[0].artwork.clone().expect("embedded cover");
+        assert_eq!(std::fs::read(&cover).unwrap(), png);
+        assert_eq!(ragas[1].artwork.as_deref(), Some(cover.as_str()));
+        tagged(
+            &music.join("5.wav"),
+            "Duet two",
+            "Ravi & Asha",
+            "Ragas",
+            None,
+        );
+        source.rescan();
+        let with_duet = block_on(source.album("Ragas", None)).unwrap();
+        assert_eq!(with_duet.len(), 3);
+        assert!(
+            with_duet
+                .iter()
+                .all(|t| t.artwork.as_deref() == Some(cover.as_str()))
+        );
+        // A cover.jpg next to the file.
+        let solo = block_on(source.artist("Ravi")).unwrap();
+        assert!(
+            solo.last()
+                .unwrap()
+                .artwork
+                .as_deref()
+                .unwrap()
+                .ends_with("b/cover.jpg")
+        );
+        assert_eq!(solo[0].artwork, None);
+
+        assert_eq!(
+            source.set_roots([music.join("b/4.wav")]),
+            1,
+            "a single file"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

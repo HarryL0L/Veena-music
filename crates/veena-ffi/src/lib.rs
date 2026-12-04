@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use veena_core::{Repeat, SourceRegistry, Track, TrackId, UrlSource};
+use veena_core::{Catalog, Repeat, SourceRegistry, Track, TrackId, UrlSource};
 use veena_player::{PlaybackState, Player, PlayerEvent, Snapshot};
 use veena_plugin::Options;
 
@@ -82,6 +82,14 @@ pub struct PlayerState {
     pub repeat: RepeatMode,
     /// A sleep timer is waiting for the current song to end.
     pub pause_at_end: bool,
+}
+
+/// A search to suggest while typing.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct SearchSuggestion {
+    pub text: String,
+    /// One of the listener's own past searches.
+    pub past: bool,
 }
 
 /// One line of lyrics; `time_ms` is when it is sung, for synced lyrics.
@@ -184,6 +192,8 @@ pub struct Veena {
     playing: Mutex<(Option<Track>, Duration)>,
     /// Where the queue is saved, to put it back after the app closes.
     queue_path: PathBuf,
+    /// Music files on this device.
+    local: Arc<veena_src_local::LocalSource>,
 }
 
 #[uniffi::export]
@@ -208,7 +218,11 @@ impl Veena {
 
         let registry = SourceRegistry::new();
         // Built-in audio sources: files on the device and direct links.
-        registry.add_resolver(Arc::new(veena_src_local::LocalSource::default()));
+        let local = Arc::new(veena_src_local::LocalSource::with_covers(
+            PathBuf::from(&cache_dir).join("covers"),
+        ));
+        registry.add_resolver(local.clone());
+        registry.add_catalog(local.clone());
         registry.add_resolver(Arc::new(UrlSource));
         let cache = veena_player::AudioCache::open(
             PathBuf::from(cache_dir).join("songs"),
@@ -233,6 +247,7 @@ impl Veena {
             radio_seed: Mutex::default(),
             playing: Mutex::default(),
             queue_path,
+            local,
         });
         // Loading bricks runs their code, which takes a moment; do it in the
         // background so the app opens at once. Searching and playing wait
@@ -379,6 +394,99 @@ impl Veena {
                 to_info(&track, source)
             })
             .collect())
+    }
+
+    /// Look for music files in these folders (a path may also be a single
+    /// file) from now on. Returns how many songs were found. Blocks while
+    /// the files are read; call off the UI thread.
+    pub fn set_music_folders(&self, folders: Vec<String>) -> u32 {
+        let roots = folders.iter().map(|f| f.trim()).filter(|f| !f.is_empty());
+        self.local.set_roots(roots.map(PathBuf::from)) as u32
+    }
+
+    /// Every music file found in the folders given to
+    /// [`Self::set_music_folders`], in folder order.
+    pub fn local_tracks(&self) -> Vec<TrackInfo> {
+        let name = veena_core::Catalog::name(self.local.as_ref()).to_owned();
+        let mut sources = self.sources.lock().unwrap();
+        self.local
+            .tracks()
+            .iter()
+            .map(|track| {
+                sources.insert((track.id.kind.clone(), track.id.id.clone()), name.clone());
+                to_info(track, name.clone())
+            })
+            .collect()
+    }
+
+    /// Searches to suggest while `query` is typed: matching past searches
+    /// first, then what the catalogs suggest. Blocks; call off the UI thread
+    /// and drop answers for text that has since changed.
+    pub fn search_suggestions(&self, query: String) -> Vec<SearchSuggestion> {
+        const MOST: usize = 8;
+        let typed = query.trim().to_lowercase();
+        if typed.is_empty() {
+            return Vec::new();
+        }
+        let mut past: Vec<String> = self
+            .library
+            .searches()
+            .into_iter()
+            .filter(|s| s.to_lowercase().contains(&typed) && s.to_lowercase() != typed)
+            .collect();
+        // Those that start with what was typed come first.
+        past.sort_by_key(|s| !s.to_lowercase().starts_with(&typed));
+        past.truncate(3);
+        self.wait_for_plugins();
+        let catalogs = self.registry.catalogs();
+        let suggested = self.runtime.block_on(async {
+            let mut all = Vec::new();
+            for catalog in catalogs {
+                match catalog.suggestions(query.trim()).await {
+                    Ok(words) => all.extend(words),
+                    Err(e) => {
+                        log::debug!(target: "veena", "suggestions from {}: {e}", catalog.name())
+                    }
+                }
+            }
+            all
+        });
+        let mut seen = std::collections::HashSet::new();
+        past.into_iter()
+            .map(|text| (text, true))
+            .chain(suggested.into_iter().map(|text| (text, false)))
+            .filter(|(text, _)| !text.trim().is_empty() && seen.insert(text.trim().to_lowercase()))
+            .take(MOST)
+            .map(|(text, past)| SearchSuggestion { text, past })
+            .collect()
+    }
+
+    /// An artist's songs, most popular first. `source` is the catalog that
+    /// found the song the listener came from; it is asked first. Blocks.
+    pub fn artist_tracks(
+        &self,
+        name: String,
+        source: String,
+    ) -> Result<Vec<TrackInfo>, VeenaError> {
+        log::info!(target: "veena", "artist page: {name}");
+        self.browse(&source, |catalog| {
+            let name = name.clone();
+            async move { catalog.artist(&name).await }
+        })
+    }
+
+    /// The songs of an album, in order. Blocks.
+    pub fn album_tracks(
+        &self,
+        title: String,
+        artist: Option<String>,
+        source: String,
+    ) -> Result<Vec<TrackInfo>, VeenaError> {
+        log::info!(target: "veena", "album page: {title}");
+        self.browse(&source, |catalog| {
+            let (title, artist) = (title.clone(), artist.clone());
+            async move { catalog.album(&title, artist.as_deref()).await }
+        })
     }
 
     /// Replace the queue with `tracks` and play from `start`.
@@ -621,6 +729,49 @@ impl Veena {
         self.library.clear_searches();
     }
 
+    /// The whole library (liked songs, playlists, history, searches) as the
+    /// text of a backup file.
+    pub fn export_library(&self) -> String {
+        self.library.export()
+    }
+
+    /// Add a backup file's contents to the library; nothing already here is
+    /// removed. Returns a sentence saying what was added.
+    pub fn import_library(&self, text: String) -> Result<String, VeenaError> {
+        let r = self.library.import(&text).map_err(VeenaError::new)?;
+        log::info!(target: "veena", "restored a backup: {r:?}");
+        let count = |n: usize, one: &str, many: &str| match n {
+            1 => format!("1 {one}"),
+            n => format!("{n} {many}"),
+        };
+        let mut parts = Vec::new();
+        if r.liked > 0 {
+            parts.push(count(r.liked, "liked song", "liked songs"));
+        }
+        if r.playlists > 0 {
+            parts.push(count(r.playlists, "playlist", "playlists"));
+        }
+        if r.playlist_songs > 0 {
+            parts.push(count(
+                r.playlist_songs,
+                "song in your playlists",
+                "songs in your playlists",
+            ));
+        }
+        if r.plays > 0 {
+            parts.push(count(
+                r.plays,
+                "song in Recently played",
+                "songs in Recently played",
+            ));
+        }
+        Ok(match parts.len() {
+            0 => "Everything in this backup is already here.".to_string(),
+            1 => format!("Added {}.", parts[0]),
+            n => format!("Added {} and {}.", parts[..n - 1].join(", "), parts[n - 1]),
+        })
+    }
+
     pub fn playlists(&self) -> Vec<PlaylistInfo> {
         self.library
             .playlists()
@@ -703,6 +854,48 @@ impl Veena {
 }
 
 impl Veena {
+    /// Ask catalogs in turn, `source` first, for a page of songs; the first
+    /// that finds any wins.
+    fn browse<F, Fut>(&self, source: &str, ask: F) -> Result<Vec<TrackInfo>, VeenaError>
+    where
+        F: Fn(Arc<dyn Catalog>) -> Fut,
+        Fut: std::future::Future<Output = veena_core::Result<Vec<Track>>>,
+    {
+        self.wait_for_plugins();
+        let mut catalogs = self.registry.catalogs();
+        catalogs.sort_by_key(|c| c.name() != source);
+        let (found, errors) = self.runtime.block_on(async {
+            let mut errors = Vec::new();
+            for catalog in catalogs {
+                let name = catalog.name().to_owned();
+                match ask(catalog).await {
+                    Ok(tracks) if !tracks.is_empty() => return (Some((name, tracks)), errors),
+                    Ok(_) => {}
+                    Err(e) => {
+                        log::warn!(target: "veena", "{name}: {e}");
+                        errors.push(format!("{name}: {e}"));
+                    }
+                }
+            }
+            (None, errors)
+        });
+        let Some((name, tracks)) = found else {
+            return if errors.is_empty() {
+                Ok(Vec::new())
+            } else {
+                Err(VeenaError::new(errors.join("; ")))
+            };
+        };
+        let mut sources = self.sources.lock().unwrap();
+        Ok(tracks
+            .into_iter()
+            .map(|track| {
+                sources.insert((track.id.kind.clone(), track.id.id.clone()), name.clone());
+                to_info(&track, name.clone())
+            })
+            .collect())
+    }
+
     /// Wait (at most 30 s) until the bricks have loaded after start-up.
     fn wait_for_plugins(&self) {
         let (lock, ready) = &self.plugins_ready;
@@ -1091,13 +1284,23 @@ pub fn install_bundled_bricks(dir: String, bricks: Vec<BundledBrick>) -> Result<
     let mut state_changed = false;
     for brick in &bricks {
         let id = brick.name.trim_end_matches(".js");
+        let bundled = brick_version(&brick.code).unwrap_or_default();
         if let Some(installed) = state.plugins.get_mut(id) {
-            let bundled = brick_version(&brick.code).unwrap_or_default();
             if compare_versions(&bundled, &installed.version).is_le() {
                 continue;
             }
             // The app ships a newer one: it becomes the installed version.
             installed.version = bundled;
+            state_changed = true;
+        } else if !bundled.is_empty() {
+            // Recorded, so an update check never swaps it for an older one.
+            state.plugins.insert(
+                id.to_owned(),
+                veena_updater::InstalledPlugin {
+                    version: bundled,
+                    ..Default::default()
+                },
+            );
             state_changed = true;
         }
         std::fs::write(dir.join(&brick.name), &brick.code).map_err(VeenaError::new)?;
@@ -1206,6 +1409,12 @@ mod tests {
         );
         let state = veena_updater::State::load(&dir).unwrap();
         assert_eq!(state.plugins["music"].version, "1.3.0");
+        // A brick new to this device is recorded too, so an update check
+        // never replaces it with an older published one.
+        let fresh = dir.join("fresh");
+        install_bundled_bricks(fresh.display().to_string(), vec![brick("2.0.0")]).unwrap();
+        let state = veena_updater::State::load(&fresh).unwrap();
+        assert_eq!(state.plugins["music"].version, "2.0.0");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1345,6 +1554,191 @@ mod tests {
                 return Some(state);
             }
         }
+    }
+
+    #[test]
+    fn artist_and_album_pages_ask_the_right_catalog() {
+        let dir = std::env::temp_dir().join(format!("veena-pages-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("plugins")).unwrap();
+        // One catalog without artist pages, one with, one whose page is empty.
+        let brick = |id: &str, priority: u32, body: &str| {
+            format!(
+                "export const meta = {{ id: \"{id}\", name: \"{id}\", version: \"1.0.0\", api: 1, kinds: [\"{id}\"], priority: {priority} }};\n\
+                 export async function search(q) {{ return []; }}\n{body}"
+            )
+        };
+        let write = |name: &str, code: String| {
+            std::fs::write(dir.join("plugins").join(name), code).unwrap()
+        };
+        write("a.js", brick("plain", 9, ""));
+        write(
+            "b.js",
+            brick(
+                "empty",
+                8,
+                "export async function artist(name) { return []; }",
+            ),
+        );
+        write(
+            "c.js",
+            brick(
+                "pages",
+                1,
+                "export async function artist(name) { return [{ id: 'x', title: name + ' hit', artist: name }]; }\n\
+                 export async function album(title, artist) { return [{ id: 'y', title: title + ' / ' + (artist ?? 'unknown') }]; }",
+            ),
+        );
+        let Ok(veena) = Veena::new(
+            dir.to_string_lossy().into(),
+            dir.join("cache").to_string_lossy().into(),
+        ) else {
+            return;
+        };
+        let songs = veena.artist_tracks("Band".into(), "plain".into()).unwrap();
+        assert_eq!(songs.len(), 1);
+        assert_eq!(songs[0].title, "Band hit");
+        assert_eq!(songs[0].source, "pages");
+        let songs = veena
+            .album_tracks("Hits".into(), Some("Band".into()), "pages".into())
+            .unwrap();
+        assert_eq!(songs[0].title, "Hits / Band");
+        let songs = veena
+            .album_tracks("Hits".into(), None, "nobody".into())
+            .unwrap();
+        assert_eq!(songs[0].title, "Hits / unknown");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn your_own_music_files() {
+        let dir = std::env::temp_dir().join(format!("veena-own-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let music = dir.join("Music");
+        std::fs::create_dir_all(music.join("Old")).unwrap();
+        std::fs::write(music.join("Morning Raga.wav"), wav()).unwrap();
+        std::fs::write(music.join("Old/Evening Raga.wav"), wav()).unwrap();
+        std::fs::create_dir_all(dir.join("data/plugins")).unwrap();
+        let Ok(veena) = Veena::new(
+            dir.join("data").to_string_lossy().into(),
+            dir.join("cache").to_string_lossy().into(),
+        ) else {
+            return;
+        };
+        assert!(veena.local_tracks().is_empty());
+        let folders = vec![music.to_string_lossy().into(), "  ".into()];
+        assert_eq!(veena.set_music_folders(folders), 2);
+        let titles: Vec<String> = veena.local_tracks().into_iter().map(|t| t.title).collect();
+        assert_eq!(titles, ["Morning Raga", "Evening Raga"]);
+        assert!(
+            veena
+                .local_tracks()
+                .iter()
+                .all(|t| t.source == "Local files")
+        );
+
+        // Search finds them too, and they play from the file.
+        let found = veena.search("evening".into()).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].kind, "file");
+        assert!(found[0].id.ends_with("Old/Evening Raga.wav"));
+
+        // A single file is fine as well; an empty list forgets them.
+        let one = music.join("Morning Raga.wav").to_string_lossy().into();
+        assert_eq!(veena.set_music_folders(vec![one]), 1);
+        assert_eq!(veena.set_music_folders(Vec::new()), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn backup_and_restore_between_devices() {
+        let dir = std::env::temp_dir().join(format!("veena-backup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let open = |name: &str| {
+            let d = dir.join(name);
+            std::fs::create_dir_all(d.join("plugins")).unwrap();
+            Veena::new(
+                d.to_string_lossy().into(),
+                d.join("cache").to_string_lossy().into(),
+            )
+        };
+        let (Ok(old), Ok(new)) = (open("old"), open("new")) else {
+            return;
+        };
+        let song = |id: &str| TrackInfo {
+            kind: "test".into(),
+            id: id.into(),
+            title: id.into(),
+            artist: None,
+            album: None,
+            duration_ms: None,
+            artwork: None,
+            source: "Test".into(),
+        };
+        old.set_liked(song("a"), true);
+        old.set_liked(song("b"), true);
+        let list = old.create_playlist("Road trip".into());
+        old.add_to_playlist(list, song("c"));
+        let backup = old.export_library();
+        assert_eq!(
+            new.import_library(backup.clone()).unwrap(),
+            "Added 2 liked songs and 1 playlist."
+        );
+        assert_eq!(new.liked().len(), 2);
+        assert_eq!(new.playlists()[0].name, "Road trip");
+        assert_eq!(
+            new.import_library(backup).unwrap(),
+            "Everything in this backup is already here."
+        );
+        assert!(new.import_library("{}".into()).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn suggestions_put_past_searches_first() {
+        let dir = std::env::temp_dir().join(format!("veena-suggest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("plugins")).unwrap();
+        std::fs::write(
+            dir.join("plugins/a.js"),
+            "export const meta = { id: \"a\", name: \"a\", version: \"1.0.0\", api: 1, kinds: [\"a\"] };\n\
+             export async function search(q) { return []; }\n\
+             export async function suggest(q) { return [q + ' remix', 'Raga Yaman', q + ' live']; }",
+        )
+        .unwrap();
+        // A catalog without suggestions is fine too.
+        std::fs::write(
+            dir.join("plugins/b.js"),
+            "export const meta = { id: \"b\", name: \"b\", version: \"1.0.0\", api: 1, kinds: [\"b\"] };\n\
+             export async function search(q) { return []; }",
+        )
+        .unwrap();
+        let Ok(veena) = Veena::new(
+            dir.to_string_lossy().into(),
+            dir.join("cache").to_string_lossy().into(),
+        ) else {
+            return;
+        };
+        for past in ["evening raga", "raga yaman", "rock", "raga"] {
+            veena.remember_search(past.into());
+        }
+        let found: Vec<(String, bool)> = veena
+            .search_suggestions(" raga ".into())
+            .into_iter()
+            .map(|s| (s.text, s.past))
+            .collect();
+        // What was typed itself is not suggested; "Raga Yaman" appears once.
+        assert_eq!(
+            found,
+            [
+                ("raga yaman".to_string(), true),
+                ("evening raga".to_string(), true),
+                ("raga remix".to_string(), false),
+                ("raga live".to_string(), false),
+            ]
+        );
+        assert!(veena.search_suggestions("  ".into()).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

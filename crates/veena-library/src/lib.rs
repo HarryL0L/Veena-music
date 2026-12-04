@@ -307,6 +307,138 @@ impl Library {
     }
 }
 
+// ---------------------------------------------------------------- Backup
+
+/// What a backup file holds: the whole library, marked as Veena's.
+#[derive(Serialize, Deserialize)]
+struct Backup {
+    #[serde(default)]
+    app: String,
+    #[serde(default)]
+    exported: u64,
+    #[serde(flatten)]
+    data: Data,
+}
+
+const BACKUP_APP: &str = "veena-music";
+
+/// What a restore added.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Restored {
+    pub liked: usize,
+    pub playlists: usize,
+    /// Songs added to playlists that were already here.
+    pub playlist_songs: usize,
+    pub plays: usize,
+}
+
+impl Library {
+    /// The whole library as a backup file's text (JSON).
+    pub fn export(&self) -> String {
+        self.read(|data| {
+            let backup = Backup {
+                app: BACKUP_APP.into(),
+                exported: now(),
+                data: Data {
+                    format: FORMAT,
+                    liked: data.liked.clone(),
+                    history: data.history.clone(),
+                    playlists: data.playlists.clone(),
+                    skips: data.skips.clone(),
+                    searches: data.searches.clone(),
+                },
+            };
+            serde_json::to_string_pretty(&backup).unwrap_or_default()
+        })
+    }
+
+    /// Add a backup to this library. Nothing is removed or replaced: songs
+    /// not liked yet are liked, new playlists are added, playlists with the
+    /// same name gain the songs they lack, and the play history is merged.
+    /// Restoring the same backup twice adds nothing the second time.
+    pub fn import(&self, text: &str) -> Result<Restored, String> {
+        let backup: Backup = serde_json::from_str(text)
+            .map_err(|_| "This isn't a Veena library backup.".to_string())?;
+        let looks_right = backup.app == BACKUP_APP
+            || !backup.data.liked.is_empty()
+            || !backup.data.playlists.is_empty()
+            || !backup.data.history.is_empty();
+        if !looks_right {
+            return Err("This isn't a Veena library backup.".into());
+        }
+        if backup.data.format > FORMAT {
+            return Err("This backup is from a newer Veena. Update the app first.".into());
+        }
+        let incoming = backup.data;
+        Ok(self.change(|data| {
+            let mut restored = Restored::default();
+            for entry in incoming.liked {
+                if !data.liked.iter().any(|e| e.track.id == entry.track.id) {
+                    data.liked.push(entry);
+                    restored.liked += 1;
+                }
+            }
+            // Each song is listed once, at its latest play.
+            for played in incoming.history {
+                match data
+                    .history
+                    .iter_mut()
+                    .find(|p| p.entry.track.id == played.entry.track.id)
+                {
+                    Some(mine) => mine.at = mine.at.max(played.at),
+                    None => {
+                        data.history.push(played);
+                        restored.plays += 1;
+                    }
+                }
+            }
+            data.history.sort_by_key(|e| std::cmp::Reverse(e.at));
+            data.history.truncate(HISTORY_LIMIT);
+            for list in incoming.playlists {
+                let same = data.playlists.iter_mut().find(|p| {
+                    p.id == list.id || p.name.trim().eq_ignore_ascii_case(list.name.trim())
+                });
+                match same {
+                    Some(mine) => {
+                        let before = mine.tracks.len();
+                        for entry in list.tracks {
+                            if !mine.tracks.iter().any(|e| e.track.id == entry.track.id) {
+                                mine.tracks.push(entry);
+                            }
+                        }
+                        if mine.tracks.len() > before {
+                            restored.playlist_songs += mine.tracks.len() - before;
+                            mine.updated = now();
+                        }
+                    }
+                    None => {
+                        data.playlists.push(list);
+                        restored.playlists += 1;
+                    }
+                }
+            }
+            for query in incoming.searches {
+                if !data.searches.iter().any(|s| s.eq_ignore_ascii_case(&query)) {
+                    data.searches.push(query);
+                }
+            }
+            data.searches.truncate(SEARCHES_KEPT);
+            for skip in incoming.skips {
+                match data.skips.iter_mut().find(|s| s.id == skip.id) {
+                    Some(mine) => {
+                        mine.count = mine.count.max(skip.count);
+                        mine.at = mine.at.max(skip.at);
+                    }
+                    None => data.skips.push(skip),
+                }
+            }
+            data.skips.sort_by_key(|e| std::cmp::Reverse(e.at));
+            data.skips.truncate(SKIP_LIMIT);
+            restored
+        }))
+    }
+}
+
 fn save(path: &Path, data: &Data) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
@@ -377,6 +509,68 @@ mod tests {
         let titles: Vec<_> = list.tracks.iter().map(|e| e.track.title.as_str()).collect();
         assert_eq!(titles, ["d", "c"]);
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_backup_restores_into_another_library() {
+        let old = Library::open(temp_path("backup-old"));
+        old.set_liked(entry("a"), true);
+        old.set_liked(entry("b"), true);
+        old.record_played(entry("a"));
+        old.record_search("raga");
+        let trip = old.create_playlist("Road trip");
+        old.add_to_playlist(&trip, entry("c"));
+        old.add_to_playlist(&trip, entry("d"));
+        let focus = old.create_playlist("Focus");
+        old.add_to_playlist(&focus, entry("e"));
+        let backup = old.export();
+        assert!(backup.contains("\"app\": \"veena-music\""));
+
+        // A phone that already has some of it.
+        let new = Library::open(temp_path("backup-new"));
+        new.set_liked(entry("b"), true);
+        new.record_played(entry("z"));
+        let mine = new.create_playlist("road trip");
+        new.add_to_playlist(&mine, entry("c"));
+        let restored = new.import(&backup).unwrap();
+        assert_eq!(
+            restored,
+            Restored {
+                liked: 1,
+                playlists: 1,
+                playlist_songs: 1,
+                plays: 1
+            }
+        );
+        let liked: Vec<_> = new.liked().iter().map(|e| e.track.title.clone()).collect();
+        assert_eq!(liked, ["b", "a"]);
+        let lists = new.playlists();
+        assert_eq!(lists.len(), 2);
+        let titles: Vec<_> = lists[0]
+            .tracks
+            .iter()
+            .map(|e| e.track.title.as_str())
+            .collect();
+        assert_eq!(
+            (lists[0].name.as_str(), titles),
+            ("road trip", vec!["c", "d"])
+        );
+        assert_eq!(lists[1].name, "Focus");
+        assert_eq!(new.history().len(), 2);
+        assert_eq!(new.searches(), ["raga"]);
+
+        // The same backup again adds nothing.
+        assert_eq!(new.import(&backup).unwrap(), Restored::default());
+
+        // Anything else is refused, and changes nothing.
+        assert!(new.import("{\"hello\": 1}").is_err());
+        assert!(new.import("not json").is_err());
+        let newer = backup.replace("\"format\": 1", "\"format\": 99");
+        assert!(new.import(&newer).unwrap_err().contains("newer"));
+        assert_eq!(new.liked().len(), 2);
+        for lib in [old, new] {
+            let _ = fs::remove_dir_all(lib.path().parent().unwrap());
+        }
     }
 
     #[test]

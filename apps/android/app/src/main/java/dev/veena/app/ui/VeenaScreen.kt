@@ -59,6 +59,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
@@ -73,6 +74,7 @@ import dev.veena.app.R
 import dev.veena.app.Section
 import uniffi.veena_ffi.PlayState
 import uniffi.veena_ffi.PlayerState
+import uniffi.veena_ffi.SearchSuggestion
 import uniffi.veena_ffi.TrackInfo
 import kotlin.math.absoluteValue
 
@@ -101,6 +103,23 @@ fun VeenaScreen(viewModel: PlayerViewModel) {
     var showSettings by rememberSaveable { mutableStateOf(false) }
     val cached by viewModel.library.cached.collectAsStateWithLifecycle()
     var collection by remember { mutableStateOf<SongList?>(null) }
+    // The listener's own music, once they have allowed it.
+    val context = LocalContext.current
+    LaunchedEffect(Unit) {
+        if (canReadMusic(context)) viewModel.library.scanFiles(context.contentResolver)
+    }
+    // Pages opened from another page (an album from its artist), for Back.
+    var previous by remember { mutableStateOf<List<SongList>>(emptyList()) }
+    fun openPage(page: SongList) {
+        collection?.let { if (it != page) previous = previous + it }
+        collection = page
+        showSettings = false
+        expanded = false
+    }
+    fun closePage() {
+        collection = previous.lastOrNull()
+        previous = previous.dropLast(1)
+    }
     var addingToPlaylist by remember { mutableStateOf<TrackInfo?>(null) }
 
     LaunchedEffect(message) {
@@ -125,10 +144,23 @@ fun VeenaScreen(viewModel: PlayerViewModel) {
         onAddToQueue = viewModel::addToQueue,
         onToggleLike = viewModel::toggleLike,
         onAddToPlaylist = { addingToPlaylist = it },
+        onOpen = ::openPage,
     )
 
+    // The mini player floats over the page, so songs scroll behind it;
+    // lists and buttons leave this much room so nothing stays hidden.
+    // Its real height is measured (it changes with font size), with a
+    // guess until the first measurement.
+    val density = LocalDensity.current
+    var miniPlayerHeight by remember { mutableStateOf(0.dp) }
+    val miniPlayerSpace = when {
+        player.current == null -> 0.dp
+        miniPlayerHeight > 0.dp -> miniPlayerHeight + 8.dp
+        else -> 128.dp
+    }
     Scaffold(
-        snackbarHost = { SnackbarHost(snackbars) },
+        // Messages show above the mini player, not behind it.
+        snackbarHost = { SnackbarHost(snackbars, Modifier.padding(bottom = miniPlayerSpace)) },
         bottomBar = {
             Column {
                 NavigationBar {
@@ -138,6 +170,7 @@ fun VeenaScreen(viewModel: PlayerViewModel) {
                             onClick = {
                                 tab = item
                                 collection = null
+                                previous = emptyList()
                                 showSettings = false
                             },
                             icon = { Icon(painterResource(item.icon), contentDescription = null) },
@@ -148,17 +181,6 @@ fun VeenaScreen(viewModel: PlayerViewModel) {
             }
         },
     ) { padding ->
-        // The mini player floats over the page, so songs scroll behind it;
-        // lists and buttons leave this much room so nothing stays hidden.
-        // Its real height is measured (it changes with font size), with a
-        // guess until the first measurement.
-        val density = LocalDensity.current
-        var miniPlayerHeight by remember { mutableStateOf(0.dp) }
-        val miniPlayerSpace = when {
-            player.current == null -> 0.dp
-            miniPlayerHeight > 0.dp -> miniPlayerHeight + 8.dp
-            else -> 128.dp
-        }
         // Home's sky reaches up behind the status bar; other pages start below it.
         val below = Modifier.padding(top = padding.calculateTopPadding())
         Box(Modifier.fillMaxSize().padding(bottom = padding.calculateBottomPadding())) {
@@ -183,12 +205,12 @@ fun VeenaScreen(viewModel: PlayerViewModel) {
                     )
                 }
                 open != null -> {
-                    BackHandler { collection = null }
+                    BackHandler { closePage() }
                     CollectionScreen(
                         collection = open,
                         viewModel = viewModel,
                         actions = actions,
-                        onBack = { collection = null },
+                        onBack = ::closePage,
                     )
                 }
                 tab == Tab.HOME -> HomeScreen(
@@ -262,6 +284,7 @@ fun VeenaScreen(viewModel: PlayerViewModel) {
             liked = current != null && actions.isLiked(current),
             onToggleLike = { current?.let(viewModel::toggleLike) },
             onAddToPlaylist = { addingToPlaylist = current },
+            onOpen = ::openPage,
             lyrics = lyrics,
         )
     }
@@ -277,8 +300,16 @@ class TrackActions(
     val onAddToQueue: (TrackInfo) -> Unit,
     val onToggleLike: (TrackInfo) -> Unit,
     val onAddToPlaylist: (TrackInfo) -> Unit,
+    /** Open an artist's or album's page. */
+    val onOpen: (SongList) -> Unit,
 ) {
     fun isPlaying(track: TrackInfo) = playingId == "${track.kind}:${track.id}"
+
+    /** "Go to artist" and "Go to album", for the songs that have them. */
+    fun pages(track: TrackInfo): List<SongAction> = listOfNotNull(
+        SongList.artistOf(track)?.let { SongAction("Go to artist", R.drawable.ic_person) { onOpen(it) } },
+        SongList.albumOf(track)?.let { SongAction("Go to album", R.drawable.ic_album) { onOpen(it) } },
+    )
 }
 
 /** Search, with Music and Videos sections. */
@@ -322,6 +353,11 @@ private fun SearchScreen(viewModel: PlayerViewModel, actions: TrackActions, onLo
         Box(Modifier.fillMaxSize()) {
             when {
                 search.searching -> LoadingIndicator(Modifier.align(Alignment.Center).size(64.dp))
+                search.typing && search.suggestions.isNotEmpty() -> Suggestions(
+                    suggestions = search.suggestions,
+                    onSearch = viewModel::searchAgain,
+                    onFill = viewModel::onQueryChange,
+                )
                 // An empty search box shows what was searched before.
                 search.query.isBlank() && history.isNotEmpty() -> SearchHistory(
                     history = history,
@@ -340,6 +376,41 @@ private fun SearchScreen(viewModel: PlayerViewModel, actions: TrackActions, onLo
                         TrackRow(track, actions, onClick = { viewModel.play(index) })
                     }
                 }
+            }
+        }
+    }
+}
+
+/** Suggestions while typing: tap to search, ↖ to put it in the box and keep typing. */
+@Composable
+private fun Suggestions(
+    suggestions: List<SearchSuggestion>,
+    onSearch: (String) -> Unit,
+    onFill: (String) -> Unit,
+) {
+    LazyColumn(contentPadding = PaddingValues(bottom = 16.dp + LocalMiniPlayerSpace.current)) {
+        items(suggestions, key = { it.text }) { item ->
+            ListItem(
+                onClick = { onSearch(item.text) },
+                leadingContent = {
+                    Icon(
+                        painterResource(if (item.past) R.drawable.ic_history else R.drawable.ic_search),
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                },
+                trailingContent = {
+                    IconButton(onClick = { onFill(item.text + " ") }) {
+                        Icon(
+                            painterResource(R.drawable.ic_north_west),
+                            contentDescription = "Use \"${item.text}\" and keep typing",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                },
+                modifier = Modifier.padding(horizontal = 8.dp),
+            ) {
+                Text(item.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
     }
@@ -478,7 +549,7 @@ fun TrackRow(
                         if (liked) R.drawable.ic_favorite else R.drawable.ic_favorite_border,
                     ) { actions.onToggleLike(track) },
                     SongAction("Add to playlist…", R.drawable.ic_playlist_add) { actions.onAddToPlaylist(track) },
-                ) + extra.map { (label, action) -> SongAction(label, REMOVE_ICON, action) },
+                ) + actions.pages(track) + extra.map { (label, action) -> SongAction(label, REMOVE_ICON, action) },
                 onDismiss = { menu = false },
             )
         }

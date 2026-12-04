@@ -11,12 +11,19 @@ export { SceneInfo }
 export struct Song {
     title: string,
     artist: string,
+    album: string,
     detail: string,
     duration: string,
     art: image,
     playing: bool,
     liked: bool,
     kept: bool,
+}
+
+/// A suggestion while typing a search: a past search, or the catalog's.
+export struct Suggestion {
+    text: string,
+    past: bool,
 }
 
 export struct LyricLine {
@@ -229,6 +236,7 @@ component PlayingOverlay inherits Rectangle {
 export enum SongAction {
     play, like, play-next, queue, remove-from-history,
     add-to-playlist, remove-from-playlist, remove-from-kept, remove-from-queue, move-up, move-down,
+    go-to-artist, go-to-album,
 }
 
 /// A playlist as the Library lists it.
@@ -329,6 +337,9 @@ component SongRow inherits Rectangle {
             MenuSeparator { }
             MenuItem { title: root.song.liked ? "Remove from liked" : "Like"; activated => { root.action(SongAction.like); } }
             MenuItem { title: "Add to playlist…"; activated => { root.action(SongAction.add-to-playlist); } }
+            if root.song.artist != "" || root.song.album != "": MenuSeparator { }
+            if root.song.artist != "": MenuItem { title: "Go to artist"; activated => { root.action(SongAction.go-to-artist); } }
+            if root.song.album != "": MenuItem { title: "Go to album"; activated => { root.action(SongAction.go-to-album); } }
             if root.list-kind == 5: MenuSeparator { }
             if root.list-kind == 5: MenuItem { title: "Move up"; enabled: root.number > 1; activated => { root.action(SongAction.move-up); } }
             if root.list-kind == 5: MenuItem { title: "Move down"; enabled: root.number < root.count; activated => { root.action(SongAction.move-down); } }
@@ -481,6 +492,8 @@ component SongCard inherits Rectangle {
             MenuSeparator { }
             MenuItem { title: root.song.liked ? "Remove from liked" : "Like"; activated => { root.action(SongAction.like); } }
             MenuItem { title: "Add to playlist…"; activated => { root.action(SongAction.add-to-playlist); } }
+            if root.song.artist != "": MenuItem { title: "Go to artist"; activated => { root.action(SongAction.go-to-artist); } }
+            if root.song.album != "": MenuItem { title: "Go to album"; activated => { root.action(SongAction.go-to-album); } }
             MenuItem { title: "Remove from recently played"; activated => { root.action(SongAction.remove-from-history); } }
         }
         area := TouchArea {
@@ -775,8 +788,45 @@ component HistoryRow inherits Rectangle {
     }
 }
 
+/// A suggested search under the box while typing.
+component SuggestionRow inherits Rectangle {
+    in property <Suggestion> item;
+    callback clicked;
+    height: 48px;
+    border-radius: 14px;
+    background: area.has-hover ? Theme.surface-high : transparent;
+    area := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        spacing: 14px;
+        Icon {
+            source: root.item.past ? @image-url("icons/history.svg") : @image-url("icons/search.svg");
+            tint: Theme.muted;
+            width: 20px;
+            height: 20px;
+            y: (parent.height - self.height) / 2;
+        }
+        Text {
+            text: root.item.text;
+            color: Theme.on-surface;
+            font-size: 15px;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+    }
+}
+
 component SearchPage inherits Rectangle {
     in property <[Song]> results;
+    in property <[Suggestion]> suggestions;
+    // Typing since the last search: suggestions show instead of results.
+    property <bool> typing;
+    callback typed(string);
     in property <[string]> history;
     callback forget-search(string);
     callback clear-searches();
@@ -818,7 +868,14 @@ component SearchPage inherits Rectangle {
                             color: Theme.on-surface;
                             vertical-alignment: center;
                             single-line: true;
-                            accepted => { root.search(self.text); }
+                            edited => {
+                                root.typing = self.text != "";
+                                root.typed(self.text);
+                            }
+                            accepted => {
+                                root.typing = false;
+                                root.search(self.text);
+                            }
                         }
                         Text {
                             visible: field.text == "";
@@ -843,7 +900,17 @@ component SearchPage inherits Rectangle {
             if !root.searching && root.message != "": Text { text: root.message; color: Theme.muted; vertical-alignment: center; }
         }
         // An empty search box shows what was searched before.
-        if field.text == "" && root.history.length > 0 && !root.searching: VerticalLayout {
+        if root.typing && root.suggestions.length > 0: ListView {
+            for item in root.suggestions: SuggestionRow {
+                item: item;
+                clicked => {
+                    root.typing = false;
+                    field.text = item.text;
+                    root.search(item.text);
+                }
+            }
+        }
+        if !root.typing && field.text == "" && root.history.length > 0 && !root.searching: VerticalLayout {
             spacing: 4px;
             HorizontalLayout {
                 padding-left: 14px;
@@ -860,6 +927,7 @@ component SearchPage inherits Rectangle {
                 for query in root.history: HistoryRow {
                     query: query;
                     clicked => {
+                        root.typing = false;
                         field.text = query;
                         root.search(query);
                     }
@@ -867,8 +935,68 @@ component SearchPage inherits Rectangle {
                 }
             }
         }
-        if !(field.text == "" && root.history.length > 0 && !root.searching): SongTable {
+        if !(root.typing && root.suggestions.length > 0) && !(field.text == "" && root.history.length > 0 && !root.searching): SongTable {
             songs: root.results;
+            action(i, a) => { root.action(i, a); }
+        }
+    }
+}
+
+/// An artist's songs or an album's, opened from a song.
+component BrowsePage inherits Rectangle {
+    in property <string> kind; // "Artist" or "Album"
+    in property <string> title;
+    in property <string> subtitle;
+    in property <image> art;
+    in property <[Song]> songs;
+    in property <bool> loading;
+    in property <string> message;
+    callback back();
+    callback play(bool);
+    callback action(int, SongAction);
+    VerticalLayout {
+        padding: 32px;
+        spacing: 16px;
+        HorizontalLayout {
+            spacing: 20px;
+            IconButton {
+                y: 0;
+                icon: @image-url("icons/arrow_back.svg");
+                clicked => { root.back(); }
+            }
+            Artwork {
+                art: root.art;
+                width: 120px;
+                height: 120px;
+                // Round for an artist, square-ish for an album.
+                corner: root.kind == "Artist" ? 60px : 18px;
+            }
+            VerticalLayout {
+                alignment: center;
+                spacing: 4px;
+                horizontal-stretch: 1;
+                Text { text: root.kind; color: Theme.accent; font-size: 13px; font-weight: 700; }
+                Text {
+                    text: root.title;
+                    color: Theme.on-surface;
+                    font-size: 34px;
+                    font-weight: 800;
+                    overflow: elide;
+                }
+                if root.subtitle != "": Text { text: root.subtitle; color: Theme.muted; overflow: elide; }
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            height: 40px;
+            if root.songs.length > 0: Chip { label: "Play"; icon: @image-url("icons/play.svg"); selected: true; clicked => { root.play(false); } }
+            if root.songs.length > 0: Chip { label: "Shuffle"; icon: @image-url("icons/shuffle.svg"); clicked => { root.play(true); } }
+            if root.loading: Text { text: "Loading…"; color: Theme.muted; vertical-alignment: center; }
+            if !root.loading && root.message != "": Text { text: root.message; color: Theme.muted; vertical-alignment: center; wrap: word-wrap; }
+        }
+        SongTable {
+            songs: root.songs;
             action(i, a) => { root.action(i, a); }
         }
     }
@@ -964,8 +1092,13 @@ component LibraryPage inherits Rectangle {
     in property <string> open-id;
     in property <string> open-name;
     in property <[Song]> open-songs;
-    in property <int> list; // 0 liked, 1 recently played, 2 playlists, 3 kept
+    in property <int> list; // 0 liked, 1 recently played, 2 playlists, 3 kept, 4 your music
+    in property <[Song]> files;
+    in property <string> music-folder;
+    in property <bool> scanning;
     callback show(int);
+    callback set-music-folder(string);
+    callback play-files(bool);
     // A song row's request, with the app's list number.
     callback action(int, int, SongAction);
     // A song dragged to a new place: list, from, to.
@@ -980,6 +1113,7 @@ component LibraryPage inherits Rectangle {
     property <bool> naming;
     property <bool> renaming;
     property <bool> confirm-delete;
+    property <bool> choosing-folder;
     changed open-id => {
         root.renaming = false;
         root.confirm-delete = false;
@@ -995,7 +1129,37 @@ component LibraryPage inherits Rectangle {
             Chip { label: "Recently played · " + root.recent.length; selected: root.list == 1; clicked => { root.show(1); } }
             Chip { label: "Playlists · " + root.playlists.length; selected: root.list == 2; clicked => { root.show(2); } }
             Chip { label: "Kept on this computer · " + root.kept.length; selected: root.list == 3; clicked => { root.show(3); } }
+            Chip { label: "Your music · " + root.files.length; selected: root.list == 4; clicked => { root.show(4); } }
         }
+        // Music files on this computer.
+        if root.list == 4 && !root.choosing-folder: HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            if root.files.length > 0: Chip { label: "Play"; icon: @image-url("icons/play.svg"); selected: true; clicked => { root.play-files(false); } }
+            if root.files.length > 0: Chip { label: "Shuffle"; icon: @image-url("icons/shuffle.svg"); clicked => { root.play-files(true); } }
+            Chip { label: "Folder: " + root.music-folder; icon: @image-url("icons/folder.svg"); clicked => { root.choosing-folder = true; } }
+            Chip { label: root.scanning ? "Looking…" : "Look again"; clicked => { root.set-music-folder(root.music-folder); } }
+        }
+        if root.list == 4 && root.choosing-folder: NameField {
+            placeholder: "Folder with your music, like ~/Music";
+            initial: root.music-folder;
+            button: "Use this folder";
+            done(path) => {
+                root.choosing-folder = false;
+                root.set-music-folder(path);
+            }
+            cancel => { root.choosing-folder = false; }
+        }
+        if root.list == 4 && root.files.length == 0 && !root.scanning: Text {
+            text: "No music files in " + root.music-folder + " yet. Put songs there (MP3, FLAC, M4A, OGG, WAV…), or choose the folder where you keep them.";
+            color: Theme.muted;
+            wrap: word-wrap;
+        }
+        if root.list == 4 && root.files.length > 0: SongTable {
+            songs: root.files;
+            action(i, a) => { root.action(8, i, a); }
+        }
+        if root.list == 4 && root.files.length == 0: Rectangle { }
         if root.list == 0: SongTable {
             songs: root.liked;
             action(i, a) => { root.action(2, i, a); }
@@ -1208,6 +1372,13 @@ component SettingsPage inherits Rectangle {
     in property <string> brick-note;
     callback check-bricks();
     callback show-logs();
+    // Library backup: where the last one went (or what went wrong), and the
+    // file to restore from.
+    in property <string> backup-note;
+    in property <string> restore-note;
+    in-out property <string> restore-path;
+    callback back-up();
+    callback restore(string);
     callback set-cache-limit(int);
     callback clear-kept();
     property <bool> confirm-clear;
@@ -1479,6 +1650,108 @@ component SettingsPage inherits Rectangle {
                         overflow: elide;
                     }
                     Chip { y: (parent.height - self.height) / 2; label: "Check for updates"; clicked => { root.check-bricks(); } }
+                }
+            }
+            Text {
+                text: "Your library";
+                color: Theme.accent;
+                font-weight: 700;
+                height: 48px;
+                vertical-alignment: center;
+            }
+            Rectangle {
+                height: 84px;
+                border-radius: 4px;
+                border-top-left-radius: Theme.radius;
+                border-top-right-radius: Theme.radius;
+                background: Theme.surface-container;
+                HorizontalLayout {
+                    padding: 16px;
+                    spacing: 16px;
+                    Rectangle {
+                        width: 40px;
+                        height: 40px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 20px;
+                        background: Theme.accent-container;
+                        Icon { source: @image-url("icons/save.svg"); tint: Theme.accent; width: 22px; height: 22px; }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 2px;
+                        horizontal-stretch: 1;
+                        Text { text: "Back up your library"; color: Theme.on-surface; font-size: 16px; }
+                        Text {
+                            text: root.backup-note != "" ? root.backup-note : "Liked songs, playlists, history and searches, saved as one file you can restore on any device.";
+                            color: Theme.muted;
+                            font-size: 13px;
+                            wrap: word-wrap;
+                        }
+                    }
+                    Chip { y: (parent.height - self.height) / 2; label: "Back up"; clicked => { root.back-up(); } }
+                }
+            }
+            Rectangle {
+                height: 140px;
+                border-radius: 4px;
+                border-bottom-left-radius: Theme.radius;
+                border-bottom-right-radius: Theme.radius;
+                background: Theme.surface-container;
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 12px;
+                    HorizontalLayout {
+                        spacing: 16px;
+                        Rectangle {
+                            width: 40px;
+                            height: 40px;
+                            border-radius: 20px;
+                            background: Theme.accent-container;
+                            Icon { source: @image-url("icons/restore.svg"); tint: Theme.accent; width: 22px; height: 22px; }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 2px;
+                            horizontal-stretch: 1;
+                            Text { text: "Restore from a backup"; color: Theme.on-surface; font-size: 16px; }
+                            Text {
+                                text: root.restore-note != "" ? root.restore-note : "Adds the backup's songs and playlists to this computer. Nothing here is removed.";
+                                color: Theme.muted;
+                                font-size: 13px;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        padding-left: 56px;
+                        spacing: 12px;
+                        Rectangle {
+                            height: 40px;
+                            horizontal-stretch: 1;
+                            border-radius: 20px;
+                            background: path.has-focus ? Theme.surface-highest : Theme.surface-high;
+                            border-width: path.has-focus ? 2px : 0;
+                            border-color: Theme.accent;
+                            path := TextInput {
+                                x: 16px;
+                                width: parent.width - 32px;
+                                text <=> root.restore-path;
+                                color: Theme.on-surface;
+                                font-size: 14px;
+                                vertical-alignment: center;
+                                single-line: true;
+                                accepted => { root.restore(self.text); }
+                            }
+                            if path.text == "": Text {
+                                x: 16px;
+                                text: "Path to a backup file";
+                                color: Theme.muted;
+                                font-size: 14px;
+                                vertical-alignment: center;
+                            }
+                        }
+                        Chip { y: (parent.height - self.height) / 2; label: "Restore"; clicked => { root.restore(root.restore-path); } }
+                    }
                 }
             }
             Text {
@@ -2177,6 +2450,7 @@ component PlayerBar inherits Rectangle {
     callback toggle-shuffle();
     callback cycle-repeat();
     callback like();
+    callback open-artist();
     callback set-volume(float);
     callback toggle-panel();
     callback toggle-queue();
@@ -2196,7 +2470,18 @@ component PlayerBar inherits Rectangle {
                 alignment: center;
                 horizontal-stretch: 1;
                 Text { text: root.has-song ? root.song.title : "Nothing playing"; color: Theme.on-surface; font-weight: 700; overflow: elide; }
-                Text { text: root.song.artist; color: Theme.muted; font-size: 13px; overflow: elide; }
+                // The artist opens their page, like a link.
+                Text {
+                    text: root.song.artist;
+                    color: artist-link.has-hover ? Theme.on-surface : Theme.muted;
+                    font-size: 13px;
+                    overflow: elide;
+                    artist-link := TouchArea {
+                        enabled: root.song.artist != "";
+                        mouse-cursor: self.enabled ? pointer : default;
+                        clicked => { root.open-artist(); }
+                    }
+                }
             }
             if root.has-song: IconButton {
                 y: (parent.height - self.height) / 2;
@@ -2340,7 +2625,14 @@ export component AppWindow inherits Window {
     background: Theme.surface;
     default-font-family: "Inter";
 
-    in-out property <int> page; // 0 home, 1 search, 2 library, 3 settings
+    in-out property <int> page; // 0 home, 1 search, 2 library, 3 settings, 4 artist or album
+    in property <string> browse-kind;
+    in property <string> browse-title;
+    in property <string> browse-subtitle;
+    in property <image> browse-art;
+    in property <[Song]> browse-songs;
+    in property <bool> browse-loading;
+    in property <string> browse-message;
     in property <string> greeting: "Welcome back";
     in property <[Song]> recent;
     // The whole history, for the Library (recent is only the latest few).
@@ -2352,6 +2644,11 @@ export component AppWindow inherits Window {
     in property <string> search-message;
     in-out property <bool> videos;
     in-out property <int> library-list;
+    in property <[Song]> files;
+    in-out property <string> music-folder;
+    in property <bool> scanning;
+    callback set-music-folder(string);
+    callback play-files(bool);
     in property <[PlaylistItem]> playlists;
     in property <string> open-playlist-id;
     in property <string> open-playlist-name;
@@ -2377,6 +2674,9 @@ export component AppWindow inherits Window {
     in property <string> sleep-label;
     in property <[BrickItem]> bricks;
     in property <string> brick-note;
+    in property <string> backup-note;
+    in property <string> restore-note;
+    in-out property <string> restore-path;
     in property <string> logs;
     in-out property <bool> logs-open;
     in-out property <bool> keep-songs: true;
@@ -2392,6 +2692,7 @@ export component AppWindow inherits Window {
     in property <[Song]> picks-b;
     in property <string> search-text;
     in property <[string]> search-history;
+    in property <[Suggestion]> suggestions;
     in-out property <bool> amb-enabled: true;
     in-out property <int> amb-day: -1;
     in-out property <int> amb-season: -1;
@@ -2417,8 +2718,11 @@ export component AppWindow inherits Window {
 
     /// A song row's request. Lists: 0 search results, 1 recently played,
     /// 2 liked, 3 kept on this computer, 4 quick picks, 5 the open
-    /// playlist, 6 the queue.
+    /// playlist, 6 the queue, 7 an artist or album page.
     callback song-action(int, int, SongAction);
+    callback browse-back();
+    callback browse-play(bool);
+    callback now-artist();
     callback search(string);
     callback show-videos(bool);
     callback toggle();
@@ -2449,12 +2753,16 @@ export component AppWindow inherits Window {
     callback clear-kept();
     callback forget-search(string);
     callback clear-searches();
+    /// The search box changed; suggestions for it arrive in `suggestions`.
+    callback typed(string);
     /// A song dragged to a new place in a list (5 the open playlist, 6 the queue).
     callback reorder(int, int, int);
     callback theme-changed();
     callback set-sleep(int);
     callback check-bricks();
     callback refresh-logs();
+    callback back-up();
+    callback restore(string);
 
     // Keyboard shortcuts. Keys typed into the search field go there first.
     keys := FocusScope {
@@ -2542,6 +2850,8 @@ export component AppWindow inherits Window {
                         focus-request: root.search-focus;
                         query: root.search-text;
                         history: root.search-history;
+                        suggestions: root.suggestions;
+                        typed(q) => { root.typed(q); }
                         forget-search(q) => { root.forget-search(q); }
                         clear-searches => { root.clear-searches(); }
                         search(q) => { root.search(q); }
@@ -2552,6 +2862,11 @@ export component AppWindow inherits Window {
                         liked: root.liked;
                         recent: root.recent-all;
                         kept: root.kept;
+                        files: root.files;
+                        music-folder: root.music-folder;
+                        scanning: root.scanning;
+                        set-music-folder(p) => { root.set-music-folder(p); }
+                        play-files(s) => { root.play-files(s); }
                         playlists: root.playlists;
                         open-id: root.open-playlist-id;
                         open-name: root.open-playlist-name;
@@ -2568,6 +2883,18 @@ export component AppWindow inherits Window {
                         play-playlist(s) => { root.play-playlist(s); }
                         clear-history => { root.clear-history(); }
                     }
+                    if root.page == 4: BrowsePage {
+                        kind: root.browse-kind;
+                        title: root.browse-title;
+                        subtitle: root.browse-subtitle;
+                        art: root.browse-art;
+                        songs: root.browse-songs;
+                        loading: root.browse-loading;
+                        message: root.browse-message;
+                        back => { root.browse-back(); }
+                        play(s) => { root.browse-play(s); }
+                        action(i, a) => { root.song-action(7, i, a); }
+                    }
                     if root.page == 3: SettingsPage {
                         keep-songs <=> root.keep-songs;
                         offline <=> root.offline;
@@ -2577,6 +2904,11 @@ export component AppWindow inherits Window {
                         theme-changed => { root.theme-changed(); }
                         bricks: root.bricks;
                         brick-note: root.brick-note;
+                        backup-note: root.backup-note;
+                        restore-note: root.restore-note;
+                        restore-path <=> root.restore-path;
+                        back-up => { root.back-up(); }
+                        restore(p) => { root.restore(p); }
                         check-bricks => { root.check-bricks(); }
                         show-logs => {
                             root.refresh-logs();
@@ -2650,6 +2982,7 @@ export component AppWindow inherits Window {
                     toggle-shuffle => { root.toggle-shuffle(); }
                     cycle-repeat => { root.cycle-repeat(); }
                     like => { root.like-now(); }
+                    open-artist => { root.now-artist(); }
                     set-volume(v) => { root.set-volume(v); }
                     toggle-panel => {
                         root.panel-open = !(root.panel-open && root.panel-mode == 0);

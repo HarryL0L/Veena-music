@@ -1,5 +1,7 @@
 package dev.veena.app
 
+import android.content.ContentResolver
+import android.provider.MediaStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -38,6 +40,59 @@ class LibraryHub(private val veena: Veena, player: PlayerHub) {
 
     private val _playlists = MutableStateFlow<List<PlaylistInfo>>(emptyList())
     val playlists: StateFlow<List<PlaylistInfo>> = _playlists.asStateFlow()
+
+    private val _files = MutableStateFlow<List<TrackInfo>>(emptyList())
+    /** The music files on this phone (empty until access is allowed). */
+    val files: StateFlow<List<TrackInfo>> = _files.asStateFlow()
+
+    private val _scanning = MutableStateFlow(false)
+    val scanning: StateFlow<Boolean> = _scanning.asStateFlow()
+
+    /**
+     * Find the phone's music through Android's media library and let the
+     * core read the files' tags and covers. Needs permission to read audio.
+     */
+    fun scanFiles(resolver: ContentResolver) {
+        scope.launch {
+            _scanning.value = true
+            try {
+                val paths = mutableListOf<String>()
+                @Suppress("DEPRECATION") // DATA is still the file path for reading.
+                val column = MediaStore.Audio.Media.DATA
+                resolver.query(
+                    MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                    arrayOf(column),
+                    "${MediaStore.Audio.Media.IS_MUSIC} != 0",
+                    null,
+                    "$column ASC",
+                )?.use { cursor ->
+                    val index = cursor.getColumnIndexOrThrow(column)
+                    while (cursor.moveToNext()) cursor.getString(index)?.let(paths::add)
+                }
+                veena.setMusicFolders(paths)
+                _files.value = veena.localTracks()
+            } catch (e: SecurityException) {
+                _files.value = emptyList()
+            } finally {
+                _scanning.value = false
+            }
+        }
+    }
+
+    /** The whole library as a backup file's text. Blocks. */
+    fun exportBackup(): String = veena.exportLibrary()
+
+    /**
+     * Add a backup's songs and playlists; nothing here is removed. Returns
+     * what was added, as a sentence. Blocks; throws if the file is wrong.
+     */
+    fun importBackup(text: String): String {
+        val summary = veena.importLibrary(text)
+        _liked.value = veena.liked()
+        _history.value = veena.history()
+        _playlists.value = veena.playlists()
+        return summary
+    }
 
     init {
         scope.launch {

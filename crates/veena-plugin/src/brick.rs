@@ -210,6 +210,38 @@ impl Catalog for PluginBrick {
             .map_err(|e| self.error(e))?;
         convert::tracks(&self.default_kind(), value).map_err(|e| self.error(e))
     }
+
+    async fn suggestions(&self, query: &str) -> Result<Vec<String>> {
+        let value = match self.call("suggest", vec![Value::from(query)]).await {
+            Ok(value) => value,
+            // Bricks without suggestions simply have none.
+            Err(PluginError::MissingExport(_)) => return Ok(Vec::new()),
+            Err(e) => return Err(self.error(e)),
+        };
+        serde_json::from_value(value).map_err(|e| {
+            self.error(PluginError::InvalidResult(format!(
+                "expected a list of words: {e}"
+            )))
+        })
+    }
+
+    async fn artist(&self, name: &str) -> Result<Vec<Track>> {
+        let value = self
+            .call("artist", vec![Value::from(name)])
+            .await
+            .map_err(|e| self.error(e))?;
+        convert::tracks(&self.default_kind(), value).map_err(|e| self.error(e))
+    }
+
+    async fn album(&self, title: &str, artist: Option<&str>) -> Result<Vec<Track>> {
+        let artist = artist.map_or(Value::Null, Value::from);
+        let value = self
+            .call("album", vec![Value::from(title), artist])
+            .await
+            .map_err(|e| self.error(e))?;
+        convert::tracks(&self.default_kind(), value).map_err(|e| self.error(e))
+    }
+
     async fn related(&self, track: &Track) -> Result<Vec<Track>> {
         let value = self
             .call("related", vec![convert::track_to_js(track)])

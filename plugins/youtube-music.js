@@ -7,7 +7,7 @@
 export const meta = {
   id: "youtube-music",
   name: "YouTube Music",
-  version: "0.3.0",
+  version: "0.4.0",
   api: 1,
   kinds: ["youtube"],
   domains: ["youtube.com"],
@@ -20,6 +20,9 @@ const BASE = veena.config.baseUrl ?? "https://music.youtube.com";
 const FALLBACK_CLIENT_VERSION = "1.20251110.01.00";
 /** Search filter: songs only. */
 const SONGS_FILTER = "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D";
+/** Search filters: artists only, albums only. */
+const ARTISTS_FILTER = "EgWKAQIgAWoKEAMQBBAJEAoQBQ%3D%3D";
+const ALBUMS_FILTER = "EgWKAQIYAWoMEA4QChADEAQQCRAF";
 const SESSION_CACHE_SECONDS = 6 * 3600;
 
 export async function search(query) {
@@ -45,6 +48,23 @@ async function searchWith(terms, params) {
   return tracks;
 }
 
+/** What YouTube Music suggests while `query` is being typed, best first. */
+export async function suggest(query) {
+  const input = query?.trim();
+  if (!input) return [];
+  const data = await api("music/get_search_suggestions", { input });
+  const found = [];
+  walk(data, (node) => {
+    const row = node.searchSuggestionRenderer ?? node.historySuggestionRenderer;
+    if (!row) return;
+    const text =
+      row.navigationEndpoint?.searchEndpoint?.query ??
+      row.suggestion?.runs?.map((r) => r.text).join("");
+    if (text && !found.includes(text)) found.push(text);
+  });
+  return found.slice(0, 10);
+}
+
 /** An album (`MPREb_...`) or playlist (`PL...`, `OLAK5uy_...`, `VL...`). */
 export async function playlist(id) {
   const browseId = /^(PL|OLAK|RD|LL)/.test(id) ? `VL${id}` : id;
@@ -52,6 +72,157 @@ export async function playlist(id) {
   const tracks = collectTracks(data);
   if (tracks.length === 0) throw new Error(`could not read playlist ${id} (${describe(data)})`);
   return tracks;
+}
+
+/**
+ * An artist's songs, most popular first: the artist's page, or all their
+ * songs when the page links to the full list. Falls back to a song search
+ * for the name, keeping only songs by them.
+ */
+export async function artist(name) {
+  const wanted = name?.trim();
+  if (!wanted) return [];
+  const page = await findPage(wanted, ARTISTS_FILTER, "MUSIC_PAGE_TYPE_ARTIST", (title) => same(title, wanted));
+  let tracks = [];
+  let data;
+  if (page) {
+    data = await api("browse", { browseId: page });
+    const all = songsListOf(data);
+    if (all) {
+      try {
+        tracks = await playlist(all);
+      } catch (e) {
+        veena.log(`full song list unavailable: ${e}`);
+      }
+    }
+    if (tracks.length === 0) tracks = collectTracks(data);
+  }
+  if (tracks.length === 0) {
+    veena.log(`no songs on the artist page for ${wanted}; searching songs`);
+    tracks = (await searchOrNothing(wanted)).filter((t) => splitArtists(t.artist).some((a) => same(a, wanted)));
+  }
+  // In some regions the page lists only videos; they play as songs too.
+  if (tracks.length < 5 && data) {
+    const seen = new Set(tracks.map((t) => t.id));
+    for (const video of videosOf(data, wanted)) {
+      if (!seen.has(video.id)) {
+        seen.add(video.id);
+        tracks.push(video);
+      }
+    }
+  }
+  return tracks;
+}
+
+/** A fallback search: a failure just means nothing more to show. */
+async function searchOrNothing(terms) {
+  try {
+    return await search(terms);
+  } catch (e) {
+    veena.log(`fallback search failed: ${e}`);
+    return [];
+  }
+}
+
+/** The videos in an artist page's carousels. */
+function videosOf(data, artistName) {
+  const videos = [];
+  walk(data, (node) => {
+    const item = node.musicTwoRowItemRenderer;
+    const videoId = item?.navigationEndpoint?.watchEndpoint?.videoId;
+    if (!videoId) return;
+    const title = item.title?.runs?.map((r) => r.text).join("");
+    if (!title) return;
+    const thumbnails = find(item.thumbnailRenderer, (n) => Array.isArray(n.thumbnails))?.thumbnails ?? [];
+    videos.push({ id: videoId, title, artist: artistName, artwork: largeArtwork(thumbnails.at(-1)?.url, videoId) });
+  });
+  return videos;
+}
+
+/**
+ * The songs of an album, in order. `artist` narrows the search when two
+ * albums share a name. Album rows leave out the artist and cover, so those
+ * come from the album itself.
+ */
+export async function album(title, artistName) {
+  const wanted = title?.trim();
+  if (!wanted) return [];
+  const terms = artistName ? `${wanted} ${artistName}` : wanted;
+  const page = await findPage(terms, ALBUMS_FILTER, "MUSIC_PAGE_TYPE_ALBUM", (t) => same(t, wanted));
+  let tracks = [];
+  if (page) {
+    const data = await api("browse", { browseId: page });
+    const cover = largeArtwork(
+      find(headerOf(data), (n) => Array.isArray(n.thumbnails))?.thumbnails?.at(-1)?.url,
+    );
+    tracks = collectTracks(data).map((t) => ({
+      ...t,
+      artist: t.artist && !/^\d/.test(t.artist) ? t.artist : artistName ?? t.artist,
+      album: t.album ?? wanted,
+      artwork: cover ?? t.artwork,
+    }));
+  }
+  if (tracks.length === 0) {
+    veena.log(`no album page for ${wanted}; searching songs`);
+    tracks = (await searchOrNothing(terms)).filter((t) => t.album && same(t.album, wanted));
+  }
+  return tracks;
+}
+
+/**
+ * The browse id of the best artist or album result: the first whose name
+ * matches, else the first. Tries the filtered search, then a plain one.
+ */
+async function findPage(terms, filter, pageType, matches) {
+  for (const params of [filter, undefined]) {
+    const data = await api("search", { query: terms, ...(params ? { params } : {}) });
+    const pages = [];
+    walk(data, (node) => {
+      const row = node.musicResponsiveListItemRenderer ?? node.musicCardShelfRenderer;
+      if (!row) return;
+      const browse = find(row.navigationEndpoint ?? row.title, (n) => n.browseEndpoint)?.browseEndpoint;
+      if (!browse || pageTypeOf(browse) !== pageType) return;
+      const name =
+        row.flexColumns?.[0]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs?.map((r) => r.text).join("") ??
+        row.title?.runs?.map((r) => r.text).join("");
+      pages.push({ id: browse.browseId, name: name ?? "" });
+    });
+    const best = pages.find((p) => matches(p.name)) ?? (params ? pages[0] : undefined);
+    if (best) return best.id;
+  }
+  return undefined;
+}
+
+/** The "See all" playlist of an artist page's songs shelf, if any. */
+function songsListOf(data) {
+  let id;
+  walk(data, (node) => {
+    const shelf = node.musicShelfRenderer;
+    if (id || !shelf) return;
+    const browse =
+      shelf.bottomEndpoint?.browseEndpoint ??
+      find(shelf.title, (n) => n.browseEndpoint)?.browseEndpoint;
+    if (browse?.browseId?.startsWith("VL")) id = browse.browseId;
+  });
+  return id;
+}
+
+function headerOf(data) {
+  return find(data, (n) => n.musicResponsiveHeaderRenderer || n.musicDetailHeaderRenderer || n.musicImmersiveHeaderRenderer);
+}
+
+function pageTypeOf(browse) {
+  return browse.browseEndpointContextSupportedConfigs?.browseEndpointContextMusicConfig?.pageType;
+}
+
+/** Names compared loosely: case, accents and punctuation ignored. */
+function same(a, b) {
+  const plain = (s) => (s ?? "").normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+  return plain(a) !== "" && plain(a) === plain(b);
+}
+
+function splitArtists(artist) {
+  return (artist ?? "").split(/,\s*|\s+&\s+/);
 }
 
 /**

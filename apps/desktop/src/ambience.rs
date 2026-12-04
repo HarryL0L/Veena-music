@@ -27,6 +27,8 @@ pub struct AmbienceSettings {
     pub cache_limit: i32,
     /// 0 follows the desktop, 1 light, 2 dark.
     pub theme: i32,
+    /// Where the listener keeps their own music files (`~` for home).
+    pub music_folder: String,
 }
 
 impl Default for AmbienceSettings {
@@ -40,6 +42,7 @@ impl Default for AmbienceSettings {
             autoplay: true,
             cache_limit: 1,
             theme: 0,
+            music_folder: default_music_folder(),
         }
     }
 }
@@ -78,6 +81,7 @@ impl AmbienceSettings {
                         .filter(|n| (0..3).contains(n))
                         .unwrap_or(0)
                 }
+                "music_folder" if !v.is_empty() => s.music_folder = v.to_owned(),
                 "cache_limit" => {
                     if let Some(n) = v.parse::<i32>().ok().filter(|n| (0..5).contains(n)) {
                         s.cache_limit = n;
@@ -96,7 +100,7 @@ impl AmbienceSettings {
         }
         let opt = |o: Option<i32>| o.map(|n| n.to_string()).unwrap_or_else(|| "auto".into());
         let text = format!(
-            "ambience={}\nday_part={}\nseason={}\nsouthern={}\nspecial_days={}\nautoplay={}\ncache_limit={}\ntheme={}\n",
+            "ambience={}\nday_part={}\nseason={}\nsouthern={}\nspecial_days={}\nautoplay={}\ncache_limit={}\ntheme={}\nmusic_folder={}\n",
             self.enabled,
             opt(self.day_part),
             opt(self.season),
@@ -104,12 +108,30 @@ impl AmbienceSettings {
             self.special_days,
             self.autoplay,
             self.cache_limit,
-            self.theme
+            self.theme,
+            self.music_folder
         );
         if let Err(e) = std::fs::write(&file, text) {
             eprintln!("veena: could not save settings: {e}");
         }
     }
+}
+
+/// The desktop's music folder (from `user-dirs.dirs`), or `~/Music`.
+fn default_music_folder() -> String {
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
+    let named = config
+        .and_then(|c| std::fs::read_to_string(c.join("user-dirs.dirs")).ok())
+        .and_then(|text| {
+            text.lines().find_map(|line| {
+                let value = line.trim().strip_prefix("XDG_MUSIC_DIR=")?;
+                let value = value.trim_matches('"').replace("$HOME", "~");
+                (value != "~" && value != "~/").then_some(value)
+            })
+        });
+    named.unwrap_or_else(|| "~/Music".into())
 }
 
 /// A first guess from the time zone; changeable in Settings.
