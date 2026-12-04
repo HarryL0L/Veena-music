@@ -15,6 +15,7 @@ use veena_player::{PlaybackState, Player, PlayerEvent, Snapshot};
 use veena_plugin::Options;
 
 mod radio;
+mod saved_queue;
 
 uniffi::setup_scaffolding!();
 
@@ -181,6 +182,8 @@ pub struct Veena {
     radio_seed: Mutex<Option<TrackId>>,
     /// The song playing and how far in it is, to notice early skips.
     playing: Mutex<(Option<Track>, Duration)>,
+    /// Where the queue is saved, to put it back after the app closes.
+    queue_path: PathBuf,
 }
 
 #[uniffi::export]
@@ -199,6 +202,7 @@ impl Veena {
         let library = Arc::new(veena_library::Library::open(
             PathBuf::from(&data_dir).join("library.json"),
         ));
+        let queue_path = PathBuf::from(&data_dir).join("queue.json");
         let plugins_dir = PathBuf::from(data_dir).join("plugins");
         std::fs::create_dir_all(&plugins_dir).map_err(VeenaError::new)?;
 
@@ -228,6 +232,7 @@ impl Veena {
             autoplay: AtomicBool::new(true),
             radio_seed: Mutex::default(),
             playing: Mutex::default(),
+            queue_path,
         });
         // Loading bricks runs their code, which takes a moment; do it in the
         // background so the app opens at once. Searching and playing wait
@@ -242,6 +247,7 @@ impl Veena {
                 ready.notify_all();
             })
             .map_err(VeenaError::new)?;
+        veena.restore_queue();
         veena.record_history();
         Ok(veena)
     }
@@ -707,12 +713,96 @@ impl Veena {
     }
 
     /// Add each song to the history when it starts.
+    /// Put back the queue saved when the app last closed, paused.
+    fn restore_queue(&self) {
+        let Some(saved) = saved_queue::SavedQueue::load(&self.queue_path) else {
+            return;
+        };
+        if saved.tracks.is_empty() {
+            return;
+        }
+        {
+            let mut sources = self.sources.lock().unwrap();
+            for e in saved.tracks.iter().filter(|e| !e.source.is_empty()) {
+                sources.insert(
+                    (e.track.id.kind.clone(), e.track.id.id.clone()),
+                    e.source.clone(),
+                );
+            }
+        }
+        self.player.restore(
+            saved.tracks.into_iter().map(|e| e.track).collect(),
+            saved.current,
+            Duration::from_millis(saved.position_ms),
+            saved.duration_ms.map(Duration::from_millis),
+            saved.repeat,
+            saved.shuffle,
+        );
+        // Wait for the player to take it, so the app's first look at the
+        // state (before it listens for changes) already shows the queue.
+        self.runtime.block_on(self.player.snapshot());
+    }
+
+    /// Save the queue as it is now (see [`Self::restore_queue`]).
+    async fn save_queue(&self) {
+        let snapshot = self.player.snapshot().await;
+        let saved = {
+            let sources = self.sources.lock().unwrap();
+            saved_queue::SavedQueue {
+                format: 0,
+                tracks: snapshot
+                    .tracks
+                    .into_iter()
+                    .map(|track| {
+                        let source = sources
+                            .get(&(track.id.kind.clone(), track.id.id.clone()))
+                            .cloned()
+                            .unwrap_or_default();
+                        veena_library::Entry { track, source }
+                    })
+                    .collect(),
+                current: snapshot.current,
+                position_ms: snapshot.position.as_millis() as u64,
+                duration_ms: snapshot.duration.map(|d| d.as_millis() as u64),
+                repeat: snapshot.repeat,
+                shuffle: snapshot.shuffle,
+            }
+        };
+        let path = self.queue_path.clone();
+        // File writes stay off the async workers.
+        let _ = tokio::task::spawn_blocking(move || saved.save(&path)).await;
+    }
+
     fn record_history(self: &Arc<Self>) {
         let mut events = self.player.subscribe();
         let veena = Arc::downgrade(self);
         self.runtime.spawn(async move {
+            // The position is saved now and then while playing, the rest of
+            // the queue whenever it changes.
+            let mut saved_at = std::time::Instant::now();
+            let mut last_position = Duration::ZERO;
             loop {
-                match events.recv().await {
+                let event = events.recv().await;
+                let save = match &event {
+                    Ok(PlayerEvent::QueueChanged | PlayerEvent::TrackChanged { .. }) => true,
+                    Ok(PlayerEvent::StateChanged(
+                        PlaybackState::Paused | PlaybackState::Stopped,
+                    )) => true,
+                    // Every 10 s while playing, and at once after a seek
+                    // (a jump in position).
+                    Ok(PlayerEvent::Position { position, .. }) => {
+                        let jumped = position.abs_diff(last_position) > Duration::from_secs(3);
+                        last_position = *position;
+                        jumped || saved_at.elapsed() >= Duration::from_secs(10)
+                    }
+                    _ => false,
+                };
+                if save {
+                    let Some(veena) = veena.upgrade() else { break };
+                    saved_at = std::time::Instant::now();
+                    veena.save_queue().await;
+                }
+                match event {
                     Ok(PlayerEvent::Position { position, .. }) => {
                         let Some(veena) = veena.upgrade() else { break };
                         veena.playing.lock().unwrap().1 = position;
@@ -1255,6 +1345,55 @@ mod tests {
                 return Some(state);
             }
         }
+    }
+
+    #[test]
+    fn the_queue_comes_back_after_restarting() {
+        let Some((veena, tracks, rx, dir)) = player_with_songs("restore", 3) else {
+            return;
+        };
+        veena.set_repeat(RepeatMode::All);
+        veena.play(tracks.clone(), 1);
+        if wait_for(
+            &rx,
+            |_| {},
+            |s| s.current == Some(1) && s.state == PlayState::Playing,
+        )
+        .is_none()
+        {
+            return eprintln!("skipping: no audio output");
+        }
+        veena.pause();
+        // Saving happens in the background; wait for the file.
+        let file = dir.join("queue.json");
+        for _ in 0..50 {
+            if std::fs::read_to_string(&file).is_ok_and(|t| t.contains("\"current\":1")) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        // A new start on the same folder, as after closing the app.
+        let again = Veena::new(
+            dir.to_string_lossy().into(),
+            dir.join("cache").to_string_lossy().into(),
+        )
+        .unwrap();
+        // Right away: the app reads this before it listens for changes.
+        let state = again.state();
+        assert_eq!(state.queue, tracks, "same songs, same order");
+        assert_eq!(state.current, Some(1));
+        assert_eq!(state.state, PlayState::Stopped, "nothing plays by itself");
+        assert_eq!(state.repeat, RepeatMode::All);
+
+        let (tx, rx2) = mpsc::channel();
+        again
+            .clone()
+            .set_listener(Box::new(Collect(Mutex::new(tx))));
+        again.toggle_pause();
+        let played = wait_for(&rx2, |_| {}, |s| s.state == PlayState::Playing).expect("plays");
+        assert_eq!(played.current, Some(1), "the restored song plays");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

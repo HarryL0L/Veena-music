@@ -80,6 +80,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     UI.with(|cell| *cell.borrow_mut() = Some(ui.clone()));
     connect(&window, &ui);
     ui.borrow().refresh_lists();
+    // Show the queue saved when the app last closed (the player bar,
+    // song and position) before anything plays.
+    let initial = ui.borrow().veena.state();
+    ui.borrow_mut().on_state(initial);
 
     // Player updates arrive on a core thread; hand them to the window's.
     veena.clone().set_listener(Box::new(Listener));

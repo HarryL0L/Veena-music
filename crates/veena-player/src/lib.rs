@@ -70,6 +70,14 @@ enum Message {
     SetShuffle(bool),
     SetRepeat(Repeat),
     SetPauseAtEnd(bool),
+    Restore {
+        tracks: Vec<Track>,
+        current: Option<usize>,
+        position: Duration,
+        duration: Option<Duration>,
+        repeat: Repeat,
+        shuffle: bool,
+    },
     Snapshot(oneshot::Sender<Snapshot>),
     Shutdown,
     // Internal
@@ -128,6 +136,8 @@ impl Player {
             autoplay: true,
             pause_at_end: false,
             load_started: Instant::now(),
+            resume_at: None,
+            seek_on_ready: None,
             failures: 0,
             state: PlaybackState::Stopped,
             position: Duration::ZERO,
@@ -221,6 +231,28 @@ impl Player {
         self.send(Message::SetRepeat(repeat));
     }
 
+    /// Put back a queue saved earlier (after the app was closed): the
+    /// tracks, the current one and where it was, without playing or loading
+    /// anything. Playing resumes the current track from `position`.
+    pub fn restore(
+        &self,
+        tracks: Vec<Track>,
+        current: Option<usize>,
+        position: Duration,
+        duration: Option<Duration>,
+        repeat: Repeat,
+        shuffle: bool,
+    ) {
+        self.send(Message::Restore {
+            tracks,
+            current,
+            position,
+            duration,
+            repeat,
+            shuffle,
+        });
+    }
+
     /// Pause when the current track ends, as a sleep timer: the next track
     /// is loaded but waits, paused. Also works with repeat-one.
     pub fn set_pause_at_end(&self, on: bool) {
@@ -265,6 +297,10 @@ struct Actor {
     pause_at_end: bool,
     /// When the current track started loading, for the logs.
     load_started: Instant,
+    /// A restored track and where to resume it, until it is played.
+    resume_at: Option<(usize, Duration)>,
+    /// Where to jump once the loading track can play.
+    seek_on_ready: Option<Duration>,
     /// Consecutive tracks that failed to play, to avoid skipping forever.
     failures: usize,
     state: PlaybackState,
@@ -366,6 +402,11 @@ impl Actor {
                 log::info!(target: "veena_player", "next");
                 self.advance(true)
             }
+            // A restored track that has not loaded yet: move where it resumes.
+            Message::Previous if self.restored_waiting() && self.position > RESTART_THRESHOLD => {
+                self.set_resume(Duration::ZERO)
+            }
+            Message::Seek(position) if self.restored_waiting() => self.set_resume(position),
             Message::Previous => {
                 if self.position > RESTART_THRESHOLD && !self.resolving {
                     self.engine.seek(Duration::ZERO);
@@ -393,6 +434,35 @@ impl Actor {
             }
             Message::SetRepeat(repeat) => {
                 self.queue.set_repeat(repeat);
+                self.emit(PlayerEvent::QueueChanged);
+            }
+            Message::Restore {
+                tracks,
+                current,
+                position,
+                duration,
+                repeat,
+                shuffle,
+            } => {
+                self.halt();
+                self.queue.clear();
+                self.queue.extend(tracks);
+                if let Some(index) = current.filter(|&i| i < self.queue.len()) {
+                    self.queue.jump(index);
+                    self.resume_at = Some((index, position));
+                    self.position = position;
+                    self.duration =
+                        duration.or_else(|| self.queue.current().and_then(|t| t.duration));
+                }
+                self.queue.set_repeat(repeat);
+                self.queue.set_shuffle(shuffle);
+                log::info!(
+                    target: "veena_player",
+                    "restored the queue: {} songs, at {} ({} s in)",
+                    self.queue.len(),
+                    current.map_or(0, |i| i + 1),
+                    position.as_secs()
+                );
                 self.emit(PlayerEvent::QueueChanged);
             }
             Message::SetPauseAtEnd(on) => {
@@ -466,6 +536,11 @@ impl Actor {
                 if self.awaiting_audio {
                     self.awaiting_audio = false;
                     self.failures = 0;
+                    if let Some(at) = self.seek_on_ready.take() {
+                        log::info!(target: "veena_player", "resuming at {} s", at.as_secs());
+                        self.engine.seek(at);
+                        self.position = at;
+                    }
                     log::info!(
                         target: "veena_player",
                         "{} after {} ms",
@@ -519,6 +594,22 @@ impl Actor {
         }
     }
 
+    /// A restored track is current but has not been loaded yet.
+    fn restored_waiting(&self) -> bool {
+        self.state == PlaybackState::Stopped && self.resume_at.is_some()
+    }
+
+    fn set_resume(&mut self, at: Duration) {
+        if let Some((index, _)) = self.resume_at {
+            self.resume_at = Some((index, at));
+            self.position = at;
+            self.emit(PlayerEvent::Position {
+                position: at,
+                duration: self.duration,
+            });
+        }
+    }
+
     fn advance(&mut self, manual: bool) {
         if self.queue.next(manual).is_some() {
             self.start_current();
@@ -541,6 +632,11 @@ impl Actor {
         self.position = Duration::ZERO;
         self.duration = track.duration;
         self.load_started = Instant::now();
+        // A restored track continues where it was.
+        self.seek_on_ready = match self.resume_at.take() {
+            Some((resume, at)) if resume == index && !at.is_zero() => Some(at),
+            _ => None,
+        };
         log::info!(
             target: "veena_player",
             "loading {} · {} ({} of {}, {})",
@@ -624,6 +720,8 @@ impl Actor {
 
     /// Stop playback and cancel any pending load.
     fn halt(&mut self) {
+        self.resume_at = None;
+        self.seek_on_ready = None;
         self.generation += 1;
         self.resolving = false;
         self.awaiting_audio = false;
