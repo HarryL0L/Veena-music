@@ -6542,6 +6542,7 @@ dependencies = [
 name = "veena-library"
 version = "0.1.0"
 dependencies = [
+ "jiff",
  "log",
  "serde",
  "serde_json",

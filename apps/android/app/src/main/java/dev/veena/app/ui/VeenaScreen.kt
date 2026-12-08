@@ -101,6 +101,7 @@ fun VeenaScreen(viewModel: PlayerViewModel) {
     var expanded by rememberSaveable { mutableStateOf(false) }
     var showLogs by rememberSaveable { mutableStateOf(false) }
     var showSettings by rememberSaveable { mutableStateOf(false) }
+    var showWrapped by rememberSaveable { mutableStateOf(false) }
     val cached by viewModel.library.cached.collectAsStateWithLifecycle()
     var collection by remember { mutableStateOf<SongList?>(null) }
     // The listener's own music, once they have allowed it.
@@ -114,6 +115,7 @@ fun VeenaScreen(viewModel: PlayerViewModel) {
         collection?.let { if (it != page) previous = previous + it }
         collection = page
         showSettings = false
+        showWrapped = false
         expanded = false
     }
     fun closePage() {
@@ -166,12 +168,13 @@ fun VeenaScreen(viewModel: PlayerViewModel) {
                 NavigationBar {
                     Tab.entries.forEach { item ->
                         NavigationBarItem(
-                            selected = tab == item && collection == null && !showSettings,
+                            selected = tab == item && collection == null && !showSettings && !showWrapped,
                             onClick = {
                                 tab = item
                                 collection = null
                                 previous = emptyList()
                                 showSettings = false
+                                showWrapped = false
                             },
                             icon = { Icon(painterResource(item.icon), contentDescription = null) },
                             label = { Text(item.label) },
@@ -192,6 +195,10 @@ fun VeenaScreen(viewModel: PlayerViewModel) {
             val edgeToEdge = onHome || showSettings
             Box(if (edgeToEdge) Modifier.fillMaxSize() else below.fillMaxSize()) {
             when {
+                showWrapped -> {
+                    BackHandler { showWrapped = false }
+                    WrappedScreen(viewModel, onBack = { showWrapped = false })
+                }
                 showSettings -> {
                     BackHandler { showSettings = false }
                     SettingsScreen(
@@ -227,7 +234,7 @@ fun VeenaScreen(viewModel: PlayerViewModel) {
                     onSettings = { showSettings = true },
                 )
                 tab == Tab.SEARCH -> SearchScreen(viewModel, actions, onLogs = { showLogs = true })
-                else -> LibraryScreen(viewModel, onOpen = { collection = it })
+                else -> LibraryScreen(viewModel, onOpen = { collection = it }, onWrapped = { showWrapped = true })
             }
             }
           }

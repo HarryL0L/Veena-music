@@ -3,7 +3,7 @@
 // Navigation rail on the left, the page in the middle, and the player on
 // the right, coloured from the song's artwork.
 
-import { ListView, Switch, Palette } from "std-widgets.slint";
+import { ListView, ScrollView, Switch, Palette } from "std-widgets.slint";
 import { AmbientScene, SceneInfo } from "ambience.slint";
 
 export { SceneInfo }
@@ -1083,6 +1083,234 @@ component PlaylistRow inherits Rectangle {
     }
 }
 
+/// One line of Wrapped: a song, artist, album, month or time of day.
+export struct WrapItem {
+    title: string,
+    detail: string,
+    art: image,
+    // Share of the largest, for bars.
+    fraction: float,
+    highlight: bool,
+}
+
+/// A rounded panel with a heading, for Wrapped.
+component WrapCard inherits Rectangle {
+    in property <string> heading;
+    in property <string> caption;
+    border-radius: Theme.radius;
+    background: Theme.surface-container;
+    VerticalLayout {
+        padding: 24px;
+        spacing: 16px;
+        VerticalLayout {
+            spacing: 2px;
+            Text { text: root.heading; color: Theme.on-surface; font-size: 20px; font-weight: 800; }
+            if root.caption != "": Text { text: root.caption; color: Theme.muted; font-size: 13px; wrap: word-wrap; }
+        }
+        @children
+    }
+}
+
+/// A numbered row with artwork, for top songs and artists.
+component WrapRow inherits Rectangle {
+    in property <int> rank;
+    in property <WrapItem> item;
+    in property <bool> round;
+    in property <bool> clickable;
+    callback clicked;
+    height: 60px;
+    border-radius: 14px;
+    background: clickable && area.has-hover ? Theme.on-surface.transparentize(0.93) : transparent;
+    HorizontalLayout {
+        padding-left: 4px;
+        padding-right: 8px;
+        spacing: 14px;
+        Text {
+            width: 28px;
+            text: root.rank;
+            color: root.rank == 1 ? Theme.accent : Theme.muted;
+            font-size: root.rank == 1 ? 22px : 18px;
+            font-weight: 800;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        Artwork {
+            y: (parent.height - self.height) / 2;
+            art: root.item.art;
+            width: 48px;
+            height: 48px;
+            corner: root.round ? 24px : 10px;
+        }
+        VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            horizontal-stretch: 1;
+            min-width: 0;
+            Text { text: root.item.title; color: Theme.on-surface; font-size: 15px; font-weight: 600; overflow: elide; }
+            Text { text: root.item.detail; color: Theme.muted; font-size: 13px; overflow: elide; }
+        }
+    }
+    area := TouchArea {
+        enabled: root.clickable;
+        mouse-cursor: root.clickable ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+/// A year of listening: top songs, artists and albums, and when.
+component WrappedView inherits Rectangle {
+    in property <int> year;
+    in property <[int]> years;
+    in property <bool> empty;
+    in property <string> minutes;
+    in property <string> summary;
+    in property <string> note;
+    in property <image> hero-art;
+    in property <string> hero-title;
+    in property <[WrapItem]> songs;
+    in property <[WrapItem]> artists;
+    in property <[WrapItem]> albums;
+    in property <[WrapItem]> months;
+    in property <string> month-line;
+    in property <[WrapItem]> times;
+    in property <string> time-line;
+    callback pick-year(int);
+    callback play-top(bool);
+    callback play-song(int);
+    VerticalLayout {
+        spacing: 16px;
+        // Other years, once there are some.
+        if root.years.length > 1: HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            for y in root.years: Chip { label: y; selected: y == root.year; clicked => { root.pick-year(y); } }
+        }
+        // The big number.
+        Rectangle {
+            border-radius: Theme.radius;
+            background: @linear-gradient(120deg, Theme.accent-container 0%, Theme.surface-container 100%);
+            HorizontalLayout {
+                padding: 32px;
+                spacing: 32px;
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 6px;
+                    horizontal-stretch: 1;
+                    Text { text: "Your " + root.year + " in music"; color: Theme.accent; font-size: 15px; font-weight: 800; }
+                    Text { text: root.minutes; color: Theme.on-surface; font-size: 72px; font-weight: 900; }
+                    Text { text: "minutes listened"; color: Theme.on-surface; font-size: 20px; font-weight: 600; }
+                    Rectangle { height: 6px; }
+                    Text { text: root.summary; color: Theme.muted; font-size: 15px; wrap: word-wrap; }
+                    if root.note != "": Text { text: root.note; color: Theme.muted; font-size: 13px; wrap: word-wrap; }
+                    Rectangle { height: 8px; }
+                    if !root.empty: HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        Chip { label: "Play your top songs"; icon: @image-url("icons/play.svg"); selected: true; clicked => { root.play-top(false); } }
+                        Chip { label: "Shuffle"; icon: @image-url("icons/shuffle.svg"); clicked => { root.play-top(true); } }
+                    }
+                }
+                if !root.empty: VerticalLayout {
+                    alignment: center;
+                    spacing: 10px;
+                    Artwork { art: root.hero-art; width: 200px; height: 200px; corner: 24px; }
+                    Text { width: 200px; text: "Most played: " + root.hero-title; color: Theme.muted; font-size: 13px; overflow: elide; horizontal-alignment: center; }
+                }
+            }
+        }
+        if !root.empty: HorizontalLayout {
+            spacing: 16px;
+            WrapCard {
+                heading: "Top songs";
+                horizontal-stretch: 1;
+                VerticalLayout {
+                    spacing: 2px;
+                    for item[i] in root.songs: WrapRow {
+                        rank: i + 1;
+                        item: item;
+                        clickable: true;
+                        clicked => { root.play-song(i); }
+                    }
+                }
+            }
+            WrapCard {
+                heading: "Top artists";
+                horizontal-stretch: 1;
+                VerticalLayout {
+                    spacing: 2px;
+                    for item[i] in root.artists: WrapRow { rank: i + 1; item: item; round: true; }
+                }
+            }
+        }
+        if !root.empty && root.albums.length > 0: WrapCard {
+            heading: "Top albums";
+            HorizontalLayout {
+                spacing: 16px;
+                alignment: start;
+                for item in root.albums: VerticalLayout {
+                    spacing: 6px;
+                    width: 150px;
+                    Artwork { art: item.art; width: 150px; height: 150px; corner: 18px; }
+                    Text { text: item.title; color: Theme.on-surface; font-size: 14px; font-weight: 600; overflow: elide; }
+                    Text { text: item.detail; color: Theme.muted; font-size: 12px; overflow: elide; }
+                }
+            }
+        }
+        if !root.empty: HorizontalLayout {
+            spacing: 16px;
+            WrapCard {
+                heading: "Month by month";
+                caption: root.month-line;
+                horizontal-stretch: 3;
+                HorizontalLayout {
+                    height: 150px;
+                    spacing: 8px;
+                    for m in root.months: VerticalLayout {
+                        spacing: 6px;
+                        horizontal-stretch: 1;
+                        Rectangle {
+                            vertical-stretch: 1;
+                            Rectangle {
+                                y: parent.height - self.height;
+                                height: max(4px, parent.height * m.fraction);
+                                border-radius: 8px;
+                                background: m.highlight ? Theme.accent : Theme.accent.transparentize(0.65);
+                            }
+                        }
+                        Text { text: m.title; color: m.highlight ? Theme.on-surface : Theme.muted; font-size: 12px; font-weight: m.highlight ? 800 : 500; horizontal-alignment: center; }
+                    }
+                }
+            }
+            WrapCard {
+                heading: root.time-line;
+                caption: "When you listen";
+                horizontal-stretch: 2;
+                VerticalLayout {
+                    spacing: 12px;
+                    for t in root.times: VerticalLayout {
+                        spacing: 4px;
+                        HorizontalLayout {
+                            Text { text: t.title; color: t.highlight ? Theme.on-surface : Theme.muted; font-size: 14px; font-weight: t.highlight ? 800 : 500; horizontal-stretch: 1; }
+                            Text { text: t.detail; color: Theme.muted; font-size: 13px; }
+                        }
+                        Rectangle {
+                            height: 10px;
+                            border-radius: 5px;
+                            background: Theme.surface-highest;
+                            Rectangle {
+                                x: 0;
+                                width: max(10px, parent.width * t.fraction);
+                                border-radius: 5px;
+                                background: t.highlight ? Theme.accent : Theme.accent.transparentize(0.55);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 component LibraryPage inherits Rectangle {
     in property <[Song]> liked;
     in property <[Song]> recent;
@@ -1092,7 +1320,25 @@ component LibraryPage inherits Rectangle {
     in property <string> open-id;
     in property <string> open-name;
     in property <[Song]> open-songs;
-    in property <int> list; // 0 liked, 1 recently played, 2 playlists, 3 kept, 4 your music
+    in property <int> list; // 0 liked, 1 recently played, 2 playlists, 3 kept, 4 your music, 5 Wrapped
+    in property <int> wrap-year;
+    in property <[int]> wrap-years;
+    in property <bool> wrap-empty;
+    in property <string> wrap-minutes;
+    in property <string> wrap-summary;
+    in property <string> wrap-note;
+    in property <image> wrap-hero-art;
+    in property <string> wrap-hero-title;
+    in property <[WrapItem]> wrap-songs;
+    in property <[WrapItem]> wrap-artists;
+    in property <[WrapItem]> wrap-albums;
+    in property <[WrapItem]> wrap-months;
+    in property <string> wrap-month-line;
+    in property <[WrapItem]> wrap-times;
+    in property <string> wrap-time-line;
+    callback wrap-pick-year(int);
+    callback wrap-play-top(bool);
+    callback wrap-play-song(int);
     in property <[Song]> files;
     in property <string> music-folder;
     in property <bool> scanning;
@@ -1130,6 +1376,33 @@ component LibraryPage inherits Rectangle {
             Chip { label: "Playlists · " + root.playlists.length; selected: root.list == 2; clicked => { root.show(2); } }
             Chip { label: "Kept on this computer · " + root.kept.length; selected: root.list == 3; clicked => { root.show(3); } }
             Chip { label: "Your music · " + root.files.length; selected: root.list == 4; clicked => { root.show(4); } }
+            Chip { label: "Wrapped " + root.wrap-year; icon: @image-url("icons/celebration.svg"); selected: root.list == 5; clicked => { root.show(5); root.wrap-pick-year(root.wrap-year); } }
+        }
+        if root.list == 5: ScrollView {
+            vertical-stretch: 1;
+            viewport-height: wrapped.preferred-height;
+            wrapped := WrappedView {
+                // Room for the scroll bar.
+                width: parent.width - 16px;
+                year: root.wrap-year;
+                years: root.wrap-years;
+                empty: root.wrap-empty;
+                minutes: root.wrap-minutes;
+                summary: root.wrap-summary;
+                note: root.wrap-note;
+                hero-art: root.wrap-hero-art;
+                hero-title: root.wrap-hero-title;
+                songs: root.wrap-songs;
+                artists: root.wrap-artists;
+                albums: root.wrap-albums;
+                months: root.wrap-months;
+                month-line: root.wrap-month-line;
+                times: root.wrap-times;
+                time-line: root.wrap-time-line;
+                pick-year(y) => { root.wrap-pick-year(y); }
+                play-top(s) => { root.wrap-play-top(s); }
+                play-song(i) => { root.wrap-play-song(i); }
+            }
         }
         // Music files on this computer.
         if root.list == 4 && !root.choosing-folder: HorizontalLayout {
@@ -2644,6 +2917,24 @@ export component AppWindow inherits Window {
     in property <string> search-message;
     in-out property <bool> videos;
     in-out property <int> library-list;
+    in property <int> wrap-year;
+    in property <[int]> wrap-years;
+    in property <bool> wrap-empty: true;
+    in property <string> wrap-minutes: "0";
+    in property <string> wrap-summary;
+    in property <string> wrap-note;
+    in property <image> wrap-hero-art;
+    in property <string> wrap-hero-title;
+    in property <[WrapItem]> wrap-songs;
+    in property <[WrapItem]> wrap-artists;
+    in property <[WrapItem]> wrap-albums;
+    in property <[WrapItem]> wrap-months;
+    in property <string> wrap-month-line;
+    in property <[WrapItem]> wrap-times;
+    in property <string> wrap-time-line;
+    callback wrap-pick-year(int);
+    callback wrap-play-top(bool);
+    callback wrap-play-song(int);
     in property <[Song]> files;
     in-out property <string> music-folder;
     in property <bool> scanning;
@@ -2873,6 +3164,24 @@ export component AppWindow inherits Window {
                         open-songs: root.open-playlist-songs;
                         list: root.library-list;
                         show(l) => { root.library-list = l; }
+                        wrap-year: root.wrap-year;
+                        wrap-years: root.wrap-years;
+                        wrap-empty: root.wrap-empty;
+                        wrap-minutes: root.wrap-minutes;
+                        wrap-summary: root.wrap-summary;
+                        wrap-note: root.wrap-note;
+                        wrap-hero-art: root.wrap-hero-art;
+                        wrap-hero-title: root.wrap-hero-title;
+                        wrap-songs: root.wrap-songs;
+                        wrap-artists: root.wrap-artists;
+                        wrap-albums: root.wrap-albums;
+                        wrap-months: root.wrap-months;
+                        wrap-month-line: root.wrap-month-line;
+                        wrap-times: root.wrap-times;
+                        wrap-time-line: root.wrap-time-line;
+                        wrap-pick-year(y) => { root.wrap-pick-year(y); }
+                        wrap-play-top(s) => { root.wrap-play-top(s); }
+                        wrap-play-song(i) => { root.wrap-play-song(i); }
                         action(l, i, a) => { root.song-action(l, i, a); }
                         reorder(l, from, to) => { root.reorder(l, from, to); }
                         open-playlist(id) => { root.open-playlist(id); }

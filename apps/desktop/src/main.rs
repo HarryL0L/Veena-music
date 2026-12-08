@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use slint::{Color, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
 use veena_ffi::{
     LyricsInfo, PlayState, PlayerListener, PlayerState, PlaylistInfo, RepeatMode, TrackInfo, Veena,
+    WrappedInfo,
 };
 
 slint::include_modules!();
@@ -77,6 +78,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         lyric_lines: Rc::new(VecModel::default()),
         heard_at: (0, Instant::now()),
         sleep: None,
+        wrapped: veena.wrapped(veena.this_year()),
     }));
     window.set_lyrics(ModelRc::from(ui.borrow().lyric_lines.clone()));
     UI.with(|cell| *cell.borrow_mut() = Some(ui.clone()));
@@ -175,6 +177,8 @@ pub(crate) struct Ui {
     /// The last position the player reported, and when.
     heard_at: (u64, Instant),
     sleep: Option<Sleep>,
+    /// The year shown in Wrapped, summed up.
+    wrapped: WrappedInfo,
 }
 
 /// The artist or album page: its songs, the page to go back to, and a
@@ -220,6 +224,12 @@ impl Ui {
             6 => self.state.queue.clone(),
             7 => self.browse.tracks.clone(),
             8 => self.files.clone(),
+            9 => self
+                .wrapped
+                .top_songs
+                .iter()
+                .map(|s| s.track.clone())
+                .collect(),
             _ => self.kept.clone(),
         }
     }
@@ -258,6 +268,156 @@ impl Ui {
             liked: liked.contains(&k),
             kept: kept.contains(&k),
         }
+    }
+
+    /// Fill the Wrapped part of the Library from `self.wrapped`.
+    fn show_wrapped(&self, window: &AppWindow) {
+        let w = &self.wrapped;
+        let items = |list: Vec<WrapItem>| ModelRc::new(VecModel::from(list));
+        let empty = w.plays == 0 && w.minutes == 0;
+        window.set_wrap_year(w.year);
+        let mut years = self.veena.wrapped_years();
+        if !years.contains(&w.year) {
+            years.insert(0, w.year);
+        }
+        window.set_wrap_years(ModelRc::new(VecModel::from(years)));
+        window.set_wrap_empty(empty);
+        window.set_wrap_minutes(thousands(w.minutes).into());
+        window.set_wrap_summary(
+            if empty {
+                format!(
+                    "Nothing counted for {} yet. Veena counts the songs you play from now on, so come back after a few.",
+                    w.year
+                )
+            } else {
+                [
+                    count(w.songs as u64, "song", "songs"),
+                    count(w.artists as u64, "artist", "artists"),
+                    count(w.plays as u64, "play", "plays"),
+                ]
+                .join(" · ")
+            }
+            .into(),
+        );
+        window.set_wrap_note(wrapped_note(w).into());
+        let top = w.top_songs.first();
+        window.set_wrap_hero_art(art(top.and_then(|s| s.track.artwork.as_deref())));
+        window.set_wrap_hero_title(
+            top.map(|s| s.track.title.clone())
+                .unwrap_or_default()
+                .into(),
+        );
+        window.set_wrap_songs(items(
+            w.top_songs
+                .iter()
+                .take(5)
+                .map(|s| WrapItem {
+                    title: s.track.title.clone().into(),
+                    detail: format!(
+                        "{} · {}",
+                        s.track.artist.as_deref().unwrap_or("Unknown artist"),
+                        count(s.plays as u64, "play", "plays")
+                    )
+                    .into(),
+                    art: art(s.track.artwork.as_deref()),
+                    ..Default::default()
+                })
+                .collect(),
+        ));
+        window.set_wrap_artists(items(
+            w.top_artists
+                .iter()
+                .map(|a| WrapItem {
+                    title: a.name.clone().into(),
+                    detail: format!(
+                        "{} · {} min",
+                        count(a.plays as u64, "play", "plays"),
+                        thousands(a.minutes)
+                    )
+                    .into(),
+                    art: art(a.artwork.as_deref()),
+                    ..Default::default()
+                })
+                .collect(),
+        ));
+        window.set_wrap_albums(items(
+            w.top_albums
+                .iter()
+                .map(|a| WrapItem {
+                    title: a.name.clone().into(),
+                    detail: a.artist.clone().into(),
+                    art: art(a.artwork.as_deref()),
+                    ..Default::default()
+                })
+                .collect(),
+        ));
+        let bars = |values: &[u64], names: &[&str]| -> (Vec<WrapItem>, usize) {
+            let most = values.iter().copied().max().unwrap_or(0);
+            let top = values
+                .iter()
+                .position(|&v| v == most && v > 0)
+                .unwrap_or(usize::MAX);
+            let list = names
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    let v = values.get(i).copied().unwrap_or(0);
+                    WrapItem {
+                        title: (*name).into(),
+                        detail: format!("{} min", thousands(v)).into(),
+                        fraction: if most == 0 {
+                            0.0
+                        } else {
+                            v as f32 / most as f32
+                        },
+                        highlight: i == top,
+                        ..Default::default()
+                    }
+                })
+                .collect();
+            (list, top)
+        };
+        const MONTHS: [&str; 12] = [
+            "January",
+            "February",
+            "March",
+            "April",
+            "May",
+            "June",
+            "July",
+            "August",
+            "September",
+            "October",
+            "November",
+            "December",
+        ];
+        let short: Vec<&str> = MONTHS.iter().map(|m| &m[..3]).collect();
+        let (months, busiest) = bars(&w.months, &short);
+        window.set_wrap_months(items(months));
+        window.set_wrap_month_line(
+            match MONTHS.get(busiest) {
+                Some(name) => format!("Busiest: {name}, {} minutes", thousands(w.months[busiest])),
+                None => String::new(),
+            }
+            .into(),
+        );
+        let (times, most) = bars(
+            &w.times_of_day,
+            &["Morning", "Afternoon", "Evening", "Night"],
+        );
+        window.set_wrap_times(items(times));
+        window.set_wrap_time_line(
+            [
+                "Morning person",
+                "Afternoon listener",
+                "Evening listener",
+                "Night owl",
+            ]
+            .get(most)
+            .copied()
+            .unwrap_or("When you listen")
+            .into(),
+        );
     }
 
     /// Rebuild every list of songs (after a search, a like, a new song or new artwork).
@@ -304,6 +464,7 @@ impl Ui {
             .and_then(|id| self.playlists.iter().find(|p| &p.id == id));
         window.set_open_playlist_id(open.map(|p| p.id.clone()).unwrap_or_default().into());
         window.set_open_playlist_name(open.map(|p| p.name.clone()).unwrap_or_default().into());
+        self.show_wrapped(&window);
         window.set_queue(model(&self.state.queue));
         window.set_queue_current(self.state.current.map_or(-1, |c| c as i32));
         // Quick picks: two rows of three, only once there are a few.
@@ -659,6 +820,30 @@ fn connect(window: &AppWindow, ui: &Rc<RefCell<Ui>>) {
             ambience_settings(&w).save();
         }
         scan_music(&veena_files, &w);
+    });
+    window.on_wrap_pick_year(|year| {
+        with_ui(|ui| {
+            ui.wrapped = ui.veena.wrapped(year);
+            ui.refresh_lists();
+        })
+    });
+    window.on_wrap_play_song(|index| with_ui(|ui| play(ui, ui.list(9), index)));
+    window.on_wrap_play_top(|shuffle| {
+        with_ui(|ui| {
+            let tracks = ui.list(9);
+            if tracks.is_empty() {
+                return;
+            }
+            let start = if shuffle {
+                random_below(tracks.len())
+            } else {
+                0
+            };
+            background(&ui.veena, move |v| {
+                v.set_shuffle(shuffle);
+                v.play(tracks, start);
+            });
+        })
     });
     window.on_play_files(|shuffle| {
         with_ui(|ui| {
@@ -1471,6 +1656,46 @@ fn open_browse(ui: &mut Ui, track: &TrackInfo, album: bool) {
             })
         });
     });
+}
+
+/// "1 song", "3 songs".
+fn count(n: u64, one: &str, many: &str) -> String {
+    if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{} {many}", thousands(n))
+    }
+}
+
+/// 4312 as "4,312".
+fn thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Says when counting started, if that was well into the year.
+fn wrapped_note(w: &WrappedInfo) -> String {
+    if w.since == 0 {
+        return String::new();
+    }
+    let Ok(at) = jiff::Timestamp::from_second(w.since as i64) else {
+        return String::new();
+    };
+    let day = at.to_zoned_datetime(jiff::tz::TimeZone::system());
+    if i32::from(day.year()) != w.year || day.day_of_year() <= 7 {
+        return String::new();
+    }
+    format!(
+        "Counted since {}. Songs played before then weren't counted.",
+        day.strftime("%-d %B")
+    )
 }
 
 fn play(ui: &Ui, tracks: Vec<TrackInfo>, index: i32) {

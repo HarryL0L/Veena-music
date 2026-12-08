@@ -13,6 +13,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use veena_core::{Track, TrackId};
 
+mod stats;
+use stats::Stats;
+pub use stats::{LocalTime, TopGroup, TopSong, Wrapped};
+
 /// Most songs kept in "recently played".
 pub const HISTORY_LIMIT: usize = 200;
 const FORMAT: u32 = 1;
@@ -81,6 +85,8 @@ const SEARCHES_KEPT: usize = 30;
 pub struct Library {
     path: PathBuf,
     data: Mutex<Data>,
+    stats_path: PathBuf,
+    stats: Mutex<Stats>,
 }
 
 impl Library {
@@ -96,9 +102,24 @@ impl Library {
             }),
             Err(_) => Data::default(),
         };
+        let stats_path = path.with_file_name("stats.json");
+        let stats = match fs::read(&stats_path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+                let aside = stats_path.with_extension("damaged.json");
+                log::warn!(
+                    "listening counts unreadable ({e}); kept as {}",
+                    aside.display()
+                );
+                let _ = fs::rename(&stats_path, aside);
+                Stats::default()
+            }),
+            Err(_) => Stats::default(),
+        };
         Self {
             path,
             data: Mutex::new(data),
+            stats_path,
+            stats: Mutex::new(stats),
         }
     }
 
@@ -110,7 +131,7 @@ impl Library {
         let mut data = self.data.lock().unwrap_or_else(|e| e.into_inner());
         let result = f(&mut data);
         data.format = FORMAT;
-        if let Err(e) = save(&self.path, &data) {
+        if let Err(e) = save(&self.path, &*data) {
             log::warn!("could not save the library: {e}");
         }
         result
@@ -199,6 +220,35 @@ impl Library {
 
     pub fn clear_searches(&self) {
         self.change(|d| d.searches.clear());
+    }
+
+    // ------------------------------------------------------------ Wrapped
+
+    /// Count `ms` of listening to a song, and one play if `play`, at the
+    /// current local time.
+    pub fn add_listening(&self, entry: &Entry, ms: u64, play: bool) {
+        self.add_listening_at(entry, ms, play, LocalTime::now());
+    }
+
+    pub fn add_listening_at(&self, entry: &Entry, ms: u64, play: bool, at: LocalTime) {
+        let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+        stats.add(entry, ms, play, at);
+        if let Err(e) = save(&self.stats_path, &*stats) {
+            log::warn!("could not save the listening counts: {e}");
+        }
+    }
+
+    /// A year of listening summed up, with up to `top` of each kind.
+    pub fn wrapped(&self, year: i32, top: usize) -> Wrapped {
+        self.stats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .wrapped(year, top)
+    }
+
+    /// Years with any listening counted, newest first.
+    pub fn wrapped_years(&self) -> Vec<i32> {
+        self.stats.lock().unwrap_or_else(|e| e.into_inner()).years()
     }
 
     // ------------------------------------------------------------ Skips
@@ -318,6 +368,9 @@ struct Backup {
     exported: u64,
     #[serde(flatten)]
     data: Data,
+    /// Listening counts for Wrapped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stats: Option<Stats>,
 }
 
 const BACKUP_APP: &str = "veena-music";
@@ -347,6 +400,7 @@ impl Library {
                     skips: data.skips.clone(),
                     searches: data.searches.clone(),
                 },
+                stats: Some(self.stats.lock().unwrap_or_else(|e| e.into_inner()).clone()),
             };
             serde_json::to_string_pretty(&backup).unwrap_or_default()
         })
@@ -370,6 +424,13 @@ impl Library {
             return Err("This backup is from a newer Veena. Update the app first.".into());
         }
         let incoming = backup.data;
+        if let Some(counts) = backup.stats {
+            let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+            stats.merge(counts);
+            if let Err(e) = save(&self.stats_path, &*stats) {
+                log::warn!("could not save the listening counts: {e}");
+            }
+        }
         Ok(self.change(|data| {
             let mut restored = Restored::default();
             for entry in incoming.liked {
@@ -439,7 +500,7 @@ impl Library {
     }
 }
 
-fn save(path: &Path, data: &Data) -> std::io::Result<()> {
+fn save(path: &Path, data: &impl Serialize) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
@@ -509,6 +570,33 @@ mod tests {
         let titles: Vec<_> = list.tracks.iter().map(|e| e.track.title.as_str()).collect();
         assert_eq!(titles, ["d", "c"]);
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn listening_counts_are_kept_and_backed_up() {
+        let path = temp_path("wrapped");
+        let at = LocalTime {
+            year: 2026,
+            month: 12,
+            hour: 20,
+            unix: 1_796_000_000,
+        };
+        {
+            let lib = Library::open(&path);
+            lib.add_listening_at(&entry("a"), 200_000, true, at);
+            lib.add_listening_at(&entry("a"), 10_000, false, at);
+        }
+        let lib = Library::open(&path);
+        let w = lib.wrapped(2026, 5);
+        assert_eq!((w.plays, w.minutes, w.songs), (1, 4, 1));
+        assert_eq!(lib.wrapped_years(), [2026]);
+
+        let other = Library::open(temp_path("wrapped-other"));
+        other.import(&lib.export()).unwrap();
+        other.import(&lib.export()).unwrap();
+        assert_eq!(other.wrapped(2026, 5), w);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        fs::remove_dir_all(other.path().parent().unwrap()).unwrap();
     }
 
     #[test]

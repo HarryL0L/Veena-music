@@ -16,6 +16,7 @@ import kotlinx.coroutines.withContext
 import uniffi.veena_ffi.PlaylistInfo
 import uniffi.veena_ffi.TrackInfo
 import uniffi.veena_ffi.Veena
+import uniffi.veena_ffi.WrappedInfo
 
 /**
  * Liked songs, recently played and playlists, kept by the Rust core. The
@@ -47,6 +48,13 @@ class LibraryHub(private val veena: Veena, player: PlayerHub) {
 
     private val _scanning = MutableStateFlow(false)
     val scanning: StateFlow<Boolean> = _scanning.asStateFlow()
+
+    /** This year on the device, and the years with listening counted. */
+    suspend fun wrappedYears(): Pair<Int, List<Int>> =
+        withContext(Dispatchers.IO) { veena.thisYear() to veena.wrappedYears() }
+
+    /** A year of listening summed up. */
+    suspend fun wrapped(year: Int): WrappedInfo = withContext(Dispatchers.IO) { veena.wrapped(year) }
 
     /**
      * Find the phone's music through Android's media library and let the

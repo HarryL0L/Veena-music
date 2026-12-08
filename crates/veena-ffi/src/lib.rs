@@ -14,6 +14,7 @@ use veena_core::{Catalog, Repeat, SourceRegistry, Track, TrackId, UrlSource};
 use veena_player::{PlaybackState, Player, PlayerEvent, Snapshot};
 use veena_plugin::Options;
 
+mod listening;
 mod radio;
 mod saved_queue;
 
@@ -116,6 +117,45 @@ pub struct LyricsInfo {
     pub instrumental: bool,
     /// The brick that found them.
     pub source: String,
+}
+
+/// A year of listening summed up.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct WrappedInfo {
+    pub year: i32,
+    pub minutes: u64,
+    /// Plays of at least half a minute (or half the song).
+    pub plays: u32,
+    /// Different songs played.
+    pub songs: u32,
+    pub artists: u32,
+    pub top_songs: Vec<TopSongInfo>,
+    pub top_artists: Vec<TopGroupInfo>,
+    pub top_albums: Vec<TopGroupInfo>,
+    /// Minutes in each month, January first.
+    pub months: Vec<u64>,
+    /// Minutes in the morning, afternoon, evening and night.
+    pub times_of_day: Vec<u64>,
+    /// When counting started that year (seconds since 1970; 0 if never).
+    pub since: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct TopSongInfo {
+    pub track: TrackInfo,
+    pub plays: u32,
+    pub minutes: u64,
+}
+
+/// An artist or album in Wrapped.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct TopGroupInfo {
+    pub name: String,
+    /// The album's artist; empty for artists.
+    pub artist: String,
+    pub artwork: Option<String>,
+    pub plays: u32,
+    pub minutes: u64,
 }
 
 /// A playlist as the library screen lists it.
@@ -729,6 +769,52 @@ impl Veena {
         self.library.clear_searches();
     }
 
+    // ------------------------------------------------------------ Wrapped
+
+    /// A year of listening summed up ("Wrapped"), with the top 10 songs and
+    /// top 5 artists and albums.
+    pub fn wrapped(&self, year: i32) -> WrappedInfo {
+        let w = self.library.wrapped(year, 10);
+        let group = |g: veena_library::TopGroup| TopGroupInfo {
+            name: g.name,
+            artist: g.artist,
+            artwork: g.artwork,
+            plays: g.plays,
+            minutes: g.minutes,
+        };
+        WrappedInfo {
+            year: w.year,
+            minutes: w.minutes,
+            plays: w.plays,
+            songs: w.songs,
+            artists: w.artists,
+            top_songs: w
+                .top_songs
+                .into_iter()
+                .map(|s| TopSongInfo {
+                    track: entry_info(&s.entry),
+                    plays: s.plays,
+                    minutes: s.minutes,
+                })
+                .collect(),
+            top_artists: w.top_artists.into_iter().take(5).map(group).collect(),
+            top_albums: w.top_albums.into_iter().take(5).map(group).collect(),
+            months: w.months,
+            times_of_day: w.times_of_day,
+            since: w.since,
+        }
+    }
+
+    /// Years with listening counted, newest first.
+    pub fn wrapped_years(&self) -> Vec<i32> {
+        self.library.wrapped_years()
+    }
+
+    /// The current year on this device.
+    pub fn this_year(&self) -> i32 {
+        veena_library::LocalTime::now().year
+    }
+
     /// The whole library (liked songs, playlists, history, searches) as the
     /// text of a backup file.
     pub fn export_library(&self) -> String {
@@ -977,6 +1063,14 @@ impl Veena {
             // the queue whenever it changes.
             let mut saved_at = std::time::Instant::now();
             let mut last_position = Duration::ZERO;
+            let mut listening = listening::Listening::default();
+            let count = |library: &Arc<veena_library::Library>, heard: Option<listening::Heard>| {
+                if let Some((entry, ms, play)) = heard {
+                    let library = library.clone();
+                    // File writes stay off the async workers.
+                    tokio::task::spawn_blocking(move || library.add_listening(&entry, ms, play));
+                }
+            };
             loop {
                 let event = events.recv().await;
                 let save = match &event {
@@ -999,9 +1093,17 @@ impl Veena {
                     veena.save_queue().await;
                 }
                 match event {
-                    Ok(PlayerEvent::Position { position, .. }) => {
+                    Ok(PlayerEvent::Position { position, duration }) => {
                         let Some(veena) = veena.upgrade() else { break };
                         veena.playing.lock().unwrap().1 = position;
+                        listening.duration(duration);
+                        count(&veena.library, listening.position(position));
+                    }
+                    Ok(PlayerEvent::StateChanged(
+                        PlaybackState::Paused | PlaybackState::Stopped,
+                    )) => {
+                        let Some(veena) = veena.upgrade() else { break };
+                        count(&veena.library, listening.take());
                     }
                     Ok(PlayerEvent::TrackChanged { track, index }) => {
                         let Some(veena) = veena.upgrade() else { break };
@@ -1016,10 +1118,10 @@ impl Veena {
                             .unwrap_or_default();
                         let library = veena.library.clone();
                         drop(veena);
+                        let entry = veena_library::Entry { track, source };
+                        count(&library, listening.start(entry.clone()));
                         // File writes stay off the async workers.
-                        tokio::task::spawn_blocking(move || {
-                            library.record_played(veena_library::Entry { track, source })
-                        });
+                        tokio::task::spawn_blocking(move || library.record_played(entry));
                     }
                     Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -1438,7 +1540,12 @@ mod tests {
 
     /// Half a second of silence as a WAV file.
     fn wav() -> Vec<u8> {
-        let (rate, samples) = (8000u32, 4000u32);
+        wav_of(4000)
+    }
+
+    /// Silence, 8000 samples a second.
+    fn wav_of(samples: u32) -> Vec<u8> {
+        let rate = 8000u32;
         let mut out = b"RIFF".to_vec();
         out.extend((36 + samples * 2).to_le_bytes());
         out.extend(b"WAVEfmt ");
@@ -1460,7 +1567,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("veena-ffi-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("song.wav");
-        std::fs::write(&file, wav()).unwrap();
+        // Two seconds: long enough to count as a play (half of it).
+        std::fs::write(&file, wav_of(16_000)).unwrap();
 
         let veena = match Veena::new(
             dir.to_string_lossy().into(),
@@ -1509,6 +1617,22 @@ mod tests {
             }
         }
         assert!(saw_playing, "playback started");
+
+        // Listening to it counted towards this year's Wrapped (saved off
+        // the player's thread, so allow a moment).
+        let year = veena.this_year();
+        let mut wrapped = veena.wrapped(year);
+        for _ in 0..20 {
+            if wrapped.plays > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            wrapped = veena.wrapped(year);
+        }
+        assert_eq!(wrapped.plays, 1);
+        assert_eq!(wrapped.top_songs[0].track.title, "Song");
+        assert!(wrapped.since > 0);
+        assert_eq!(veena.wrapped_years(), [year]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -113,7 +113,7 @@ fun canReadMusic(context: Context) =
 
 /** Liked songs and playlists. */
 @Composable
-fun LibraryScreen(viewModel: PlayerViewModel, onOpen: (SongList) -> Unit) {
+fun LibraryScreen(viewModel: PlayerViewModel, onOpen: (SongList) -> Unit, onWrapped: () -> Unit) {
     val liked by viewModel.library.liked.collectAsStateWithLifecycle()
     val history by viewModel.library.history.collectAsStateWithLifecycle()
     val playlists by viewModel.library.playlists.collectAsStateWithLifecycle()
@@ -156,6 +156,9 @@ fun LibraryScreen(viewModel: PlayerViewModel, onOpen: (SongList) -> Unit) {
                 ) {
                     onOpen(SongList.Files)
                 }
+            }
+            item {
+                LibraryRow("Wrapped", "Your year in music", null, R.drawable.ic_celebration, onClick = onWrapped)
             }
             if (playlists.isNotEmpty()) item { SectionTitle("Playlists") }
             items(playlists, key = { it.id }) { list ->
