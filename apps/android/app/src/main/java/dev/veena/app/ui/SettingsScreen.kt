@@ -626,7 +626,7 @@ private fun AppUpdateItem(updater: AppUpdater, state: AppUpdateState) {
                 if (state.info.known) "You have the newest version." else "Development build. The newest is ${state.info.latest}: ${state.info.title}"
             is AppUpdateState.Available -> "${state.info.title} · ${state.info.date} · ${size(state.info)}. Tap to download and install."
             is AppUpdateState.Downloading -> "${(state.fraction * 100).toInt()}% of ${size(state.info)}"
-            is AppUpdateState.Installing -> "If Android's installer didn't open, tap here."
+            is AppUpdateState.Installing -> "Downloaded. Tap to open Android's installer again."
             is AppUpdateState.Failed -> state.message
         },
         onClick = {

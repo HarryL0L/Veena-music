@@ -2,6 +2,8 @@ package dev.veena.app
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.Signature
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -76,9 +78,7 @@ class AppUpdater(private val context: Context) {
 
     /** Check quietly once a day, when the app opens; failures stay quiet. */
     fun checkNowAndThen() {
-        // An update downloaded earlier has been installed (or given up on)
-        // by the time Veena starts again; Update downloads afresh anyway.
-        File(context.cacheDir, "updates").deleteRecursively()
+        clearInstalledDownload()
         val last = prefs.getLong(LAST_CHECK, 0)
         if (BuildConfig.COMMIT.isEmpty() || System.currentTimeMillis() - last < DAY_MS) return
         val asset = asset ?: return
@@ -112,8 +112,10 @@ class AppUpdater(private val context: Context) {
         }
         _state.value = AppUpdateState.Downloading(info, 0f)
         scope.launch {
-            val dir = File(context.cacheDir, "updates").apply { mkdirs() }
-            dir.listFiles()?.forEach { it.delete() }
+            // A download kept from an install that failed or was cancelled is
+            // used again when it is still the newest build (its hash is checked).
+            val dir = updatesDir().apply { mkdirs() }
+            dir.listFiles()?.filter { it.name != asset }?.forEach { it.delete() }
             val file = File(dir, asset)
             runCatching {
                 downloadAppUpdate(asset, file.absolutePath, object : DownloadProgress {
@@ -123,6 +125,16 @@ class AppUpdater(private val context: Context) {
                     }
                 })
             }.onSuccess {
+                prefs.edit().putString(DOWNLOADED, info.latest).apply()
+                if (sameSigner(file) == false) {
+                    file.delete()
+                    _state.value = AppUpdateState.Failed(
+                        "This update is signed with a different key from the Veena on this phone, " +
+                            "so Android won't install it over it. To switch, back up your library, " +
+                            "uninstall Veena and install the new version.",
+                    )
+                    return@launch
+                }
                 _state.value = AppUpdateState.Installing(info)
                 val uri = FileProvider.getUriForFile(context, "${context.packageName}.updates", file)
                 context.startActivity(
@@ -138,8 +150,49 @@ class AppUpdater(private val context: Context) {
 
     private fun canInstall() = context.packageManager.canRequestPackageInstalls()
 
+    private fun updatesDir() = File(context.cacheDir, "updates")
+
+    /** Once the downloaded build is the one running, its file can go. */
+    private fun clearInstalledDownload() {
+        val downloaded = prefs.getString(DOWNLOADED, null)
+        val installed = downloaded == null ||
+            (build.isNotEmpty() && (build.startsWith(downloaded) || downloaded.startsWith(build)))
+        if (installed) {
+            updatesDir().deleteRecursively()
+            prefs.edit().remove(DOWNLOADED).apply()
+        }
+    }
+
+    /**
+     * Whether [apk] is Veena signed with the same key as this app. Android
+     * checks this itself when installing; asking first gives a clear reason
+     * instead of "App not installed". Null when it can't be told.
+     */
+    private fun sameSigner(apk: File): Boolean? = runCatching {
+        val pm = context.packageManager
+        // Ask for both: some Android versions only fill in the older field
+        // for a file that isn't installed yet.
+        @Suppress("DEPRECATION")
+        val flags = PackageManager.GET_SIGNATURES or
+            (if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES else 0)
+        val newInfo = pm.getPackageArchiveInfo(apk.path, flags) ?: return@runCatching false
+        if (newInfo.packageName != context.packageName) return@runCatching false
+        val new = signers(newInfo)
+        val old = signers(pm.getPackageInfo(context.packageName, flags))
+        Log.i("veena", "update signers: new ${new?.size ?: "unknown"}, installed ${old?.size ?: "unknown"}, same ${new == old}")
+        if (new == null || old == null) null else new == old
+    }.getOrNull()
+
+    private fun signers(info: android.content.pm.PackageInfo): Set<Signature>? {
+        val current = if (Build.VERSION.SDK_INT >= 28) info.signingInfo?.apkContentsSigners else null
+        @Suppress("DEPRECATION")
+        return (current ?: info.signatures)?.toSet()?.takeIf { it.isNotEmpty() }
+    }
+
     companion object {
         private const val LAST_CHECK = "last-check"
+        /** The build whose APK is kept in the cache, waiting to install. */
+        private const val DOWNLOADED = "downloaded"
         private const val DAY_MS = 24 * 60 * 60 * 1000L
     }
 }

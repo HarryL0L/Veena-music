@@ -135,6 +135,10 @@ pub fn download_app(
             download.url
         )));
     }
+    if already_downloaded(download, dest) {
+        progress(download.size);
+        return Ok(());
+    }
     let bytes = get(&download.url, MAX_APP_BYTES, progress)?;
     if download.size > 0 && bytes.len() as u64 != download.size {
         return Err(UpdateError::Network(format!(
@@ -152,6 +156,19 @@ pub fn download_app(
         }
     }
     write_atomic(dest, &bytes)
+}
+
+/// Whether `dest` already holds this build (say, from an install that
+/// failed or was cancelled). Only trusted when GitHub gave its hash.
+fn already_downloaded(download: &AppDownload, dest: &Path) -> bool {
+    let Some(expected) = &download.sha256 else {
+        return false;
+    };
+    match std::fs::metadata(dest) {
+        Ok(meta) if download.size == 0 || meta.len() == download.size => {}
+        _ => return false,
+    }
+    std::fs::read(dest).is_ok_and(|bytes| crate::sha256_hex(&bytes).eq_ignore_ascii_case(expected))
 }
 
 fn get(url: &str, limit: u64, progress: &mut dyn FnMut(u64)) -> Result<Vec<u8>, UpdateError> {
@@ -233,6 +250,29 @@ mod tests {
         let json = RELEASE.replace("82cc3cec332c194d547ead0e4a46778ff5da4c99", "main");
         let r = parse_release(json.as_bytes(), "veena-arm64.apk").unwrap();
         assert_eq!(r.commit, "82cc3ce");
+    }
+
+    #[test]
+    fn reuses_a_download_that_matches() {
+        let dest = std::env::temp_dir().join(format!("veena-reuse-{}.apk", std::process::id()));
+        std::fs::write(&dest, b"the new app").unwrap();
+        let mut download = AppDownload {
+            name: "veena-arm64.apk".into(),
+            // Unreachable: a match must not touch the network.
+            url: "https://127.0.0.1:9/veena-arm64.apk".into(),
+            size: 11,
+            sha256: Some(crate::sha256_hex(b"the new app")),
+        };
+        let mut heard = 0;
+        download_app(&download, &dest, &mut |n| heard = n).unwrap();
+        assert_eq!(heard, 11);
+
+        // A file that doesn't match (or with no hash to check) is fetched again.
+        download.sha256 = Some(crate::sha256_hex(b"an old app!"));
+        assert!(!already_downloaded(&download, &dest));
+        download.sha256 = None;
+        assert!(!already_downloaded(&download, &dest));
+        let _ = std::fs::remove_file(&dest);
     }
 }
 
