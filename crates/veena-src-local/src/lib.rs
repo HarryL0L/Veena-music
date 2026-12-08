@@ -190,8 +190,91 @@ pub fn scan(roots: &[PathBuf]) -> Vec<Track> {
     paths.dedup();
     paths
         .iter()
-        .map(|p| LocalSource::track_from_path(p))
+        .map(|p| (p, LocalSource::track_from_path(p)))
+        .filter(|(p, track)| !looks_like_recording(p, track))
+        .map(|(_, track)| track)
         .collect()
+}
+
+/// Folders phones and apps keep recordings and system sounds in, written
+/// in lower case without spaces, dashes or underscores.
+const NOT_MUSIC_FOLDERS: &[&str] = &[
+    "recording",
+    "recordings",
+    "recorder",
+    "voicerecorder",
+    "voicerecordings",
+    "soundrecorder",
+    "soundrecord",
+    "soundrecordings",
+    "callrecord",
+    "callrecorder",
+    "callrecordings",
+    "standardrecordings",
+    "meetingrecordings",
+    "voicenotes",
+    "whatsappvoicenotes",
+    "notifications",
+    "ringtones",
+    "alarms",
+];
+
+/// How recorder apps name their files.
+const RECORDING_NAMES: &[&str] = &[
+    "recording",
+    "new recording",
+    "standard recording",
+    "meeting recording",
+    "voice",
+    "call",
+    "rec_",
+    "rec-",
+    "rec ",
+    "ptt-",
+    "audio_record",
+    "sound_record",
+];
+
+/// Whether a file looks like a voice recording (or a ringtone) rather than
+/// music: it is in a recorder's folder, or it has no artist tag and a name
+/// like "Recording 3" or "20261204_101522".
+pub fn looks_like_recording(path: &Path, track: &Track) -> bool {
+    let squash = |s: &str| -> String {
+        s.chars()
+            .filter(|c| !matches!(c, ' ' | '-' | '_' | '.'))
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    let in_recorder_folder = path
+        .parent()
+        .into_iter()
+        .flat_map(Path::components)
+        .filter_map(|c| c.as_os_str().to_str())
+        .any(|folder| NOT_MUSIC_FOLDERS.contains(&squash(folder).as_str()));
+    if in_recorder_folder {
+        return true;
+    }
+    if track
+        .artist
+        .as_deref()
+        .is_some_and(|a| !a.trim().is_empty())
+    {
+        return false;
+    }
+    let name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
+    let recorder_name = RECORDING_NAMES.iter().any(|start| name.starts_with(start));
+    // A date and time and nothing else, as recorders name files.
+    let digits = name.chars().filter(char::is_ascii_digit).count();
+    let only_a_date = digits >= 8
+        && name
+            .chars()
+            .all(|c| c.is_ascii_digit() || " -_.".contains(c));
+    recorder_name || only_a_date
 }
 
 #[async_trait]
@@ -299,6 +382,51 @@ impl Resolver for LocalSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leaves_out_recordings() {
+        let song = |artist: Option<&str>| {
+            let mut t = Track::new(TrackId::new("file", "x"), "x");
+            t.artist = artist.map(str::to_owned);
+            t
+        };
+        let recording =
+            |path: &str, artist: Option<&str>| looks_like_recording(Path::new(path), &song(artist));
+        // Recorder folders, whatever the tags say.
+        assert!(recording(
+            "/sdcard/Music/Recordings/Standard Recordings/Standard recording 1.mp3",
+            None
+        ));
+        assert!(recording(
+            "/sdcard/Recordings/Voice Recorder/Lecture.m4a",
+            Some("Me")
+        ));
+        assert!(recording(
+            "/sdcard/MIUI/sound_recorder/call_rec/x.mp3",
+            None
+        ));
+        assert!(recording(
+            "/sdcard/Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Voice Notes/1/PTT-1.opus",
+            None
+        ));
+        assert!(recording("/sdcard/Notifications/ding.ogg", None));
+        // Recorder names, when there is no artist.
+        assert!(recording("/sdcard/Music/Meeting recording 1.m4a", None));
+        assert!(recording("/sdcard/Music/20261204_101522.m4a", None));
+        assert!(recording("/sdcard/Download/Voice 004.m4a", None));
+        // Music stays, even with words like these in it.
+        assert!(!recording(
+            "/sdcard/Music/Voice of the Night.mp3",
+            Some("Aria Vale")
+        ));
+        assert!(!recording(
+            "/sdcard/Music/Live Recordings Tour/01 Intro.mp3",
+            None
+        ));
+        assert!(!recording("/sdcard/Music/Records/Song.flac", None));
+        assert!(!recording("/sdcard/Music/Night/Stars.wav", None));
+        assert!(!recording("/sdcard/Music/1999.mp3", None));
+    }
 
     #[test]
     fn scans_and_searches_by_file_name() {

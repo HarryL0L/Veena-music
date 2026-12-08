@@ -1,6 +1,7 @@
 package dev.veena.app
 
 import android.content.ContentResolver
+import android.os.Build
 import android.provider.MediaStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -70,7 +71,14 @@ class LibraryHub(private val veena: Veena, player: PlayerHub) {
                 resolver.query(
                     MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
                     arrayOf(column),
-                    "${MediaStore.Audio.Media.IS_MUSIC} != 0",
+                    // Music only: Android 12 and later also mark voice
+                    // recordings (the core leaves out the rest by folder
+                    // and name).
+                    if (Build.VERSION.SDK_INT >= 31) {
+                        "${MediaStore.Audio.Media.IS_MUSIC} != 0 AND ${MediaStore.Audio.Media.IS_RECORDING} = 0"
+                    } else {
+                        "${MediaStore.Audio.Media.IS_MUSIC} != 0"
+                    },
                     null,
                     "$column ASC",
                 )?.use { cursor ->
