@@ -1,0 +1,142 @@
+package dev.veena.app
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import android.util.Log
+import androidx.core.content.FileProvider
+import java.io.File
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import uniffi.veena_ffi.AppUpdateInfo
+import uniffi.veena_ffi.DownloadProgress
+import uniffi.veena_ffi.checkAppUpdate
+import uniffi.veena_ffi.downloadAppUpdate
+
+/** Where checking for and installing a new version of the app stands. */
+sealed interface AppUpdateState {
+    data object Idle : AppUpdateState
+    data object Checking : AppUpdateState
+    data class UpToDate(val info: AppUpdateInfo) : AppUpdateState
+    data class Available(val info: AppUpdateInfo) : AppUpdateState
+    /** [fraction] from 0 to 1. */
+    data class Downloading(val info: AppUpdateInfo, val fraction: Float) : AppUpdateState
+    /** Downloaded; Android's installer was asked to install it. */
+    data class Installing(val info: AppUpdateInfo) : AppUpdateState
+    data class Failed(val message: String) : AppUpdateState
+}
+
+/**
+ * Finds newer builds of the app on GitHub (the nightly release), downloads
+ * the one for this phone and hands it to Android's installer. Android only
+ * accepts it when it is signed with the same key as the installed app.
+ */
+class AppUpdater(private val context: Context) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val prefs = context.getSharedPreferences("app-updates", Context.MODE_PRIVATE)
+
+    private val _state = MutableStateFlow<AppUpdateState>(AppUpdateState.Idle)
+    val state: StateFlow<AppUpdateState> = _state.asStateFlow()
+
+    /** The build this app is: its commit, shortened ("" for development builds). */
+    val build: String = BuildConfig.COMMIT.take(7)
+
+    /** The download for this phone's processor, if one is made. */
+    private val asset: String? = when {
+        Build.SUPPORTED_ABIS.contains("arm64-v8a") -> "veena-arm64.apk"
+        Build.SUPPORTED_ABIS.contains("x86_64") -> "veena-x86_64.apk"
+        else -> null
+    }
+
+    /** Check now (from Settings). */
+    fun check() {
+        val asset = asset ?: run {
+            _state.value = AppUpdateState.Failed("There's no download of Veena for this phone's processor.")
+            return
+        }
+        if (_state.value is AppUpdateState.Checking || _state.value is AppUpdateState.Downloading) return
+        _state.value = AppUpdateState.Checking
+        scope.launch {
+            _state.value = runCatching { checkAppUpdate(BuildConfig.COMMIT, asset) }.fold(
+                { info ->
+                    prefs.edit().putLong(LAST_CHECK, System.currentTimeMillis()).apply()
+                    if (info.available) AppUpdateState.Available(info) else AppUpdateState.UpToDate(info)
+                },
+                { AppUpdateState.Failed("Couldn't check for updates: ${it.message}") },
+            )
+        }
+    }
+
+    /** Check quietly once a day, when the app opens; failures stay quiet. */
+    fun checkNowAndThen() {
+        val last = prefs.getLong(LAST_CHECK, 0)
+        if (BuildConfig.COMMIT.isEmpty() || System.currentTimeMillis() - last < DAY_MS) return
+        val asset = asset ?: return
+        scope.launch {
+            runCatching { checkAppUpdate(BuildConfig.COMMIT, asset) }
+                .onSuccess { info ->
+                    prefs.edit().putLong(LAST_CHECK, System.currentTimeMillis()).apply()
+                    if (info.available && _state.value is AppUpdateState.Idle) {
+                        _state.value = AppUpdateState.Available(info)
+                    }
+                }
+                .onFailure { Log.i("veena", "app update check: ${it.message}") }
+        }
+    }
+
+    /** Download the new version and open Android's installer. */
+    fun install() {
+        val info = when (val s = _state.value) {
+            is AppUpdateState.Available -> s.info
+            is AppUpdateState.Installing -> s.info
+            else -> return
+        }
+        val asset = asset ?: return
+        if (!canInstall()) {
+            // Android asks once whether Veena may install apps.
+            context.startActivity(
+                Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}"))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+            return
+        }
+        _state.value = AppUpdateState.Downloading(info, 0f)
+        scope.launch {
+            val dir = File(context.cacheDir, "updates").apply { mkdirs() }
+            dir.listFiles()?.forEach { it.delete() }
+            val file = File(dir, asset)
+            runCatching {
+                downloadAppUpdate(asset, file.absolutePath, object : DownloadProgress {
+                    override fun onProgress(received: ULong, total: ULong) {
+                        val fraction = if (total == 0UL) 0f else received.toFloat() / total.toFloat()
+                        _state.value = AppUpdateState.Downloading(info, fraction)
+                    }
+                })
+            }.onSuccess {
+                _state.value = AppUpdateState.Installing(info)
+                val uri = FileProvider.getUriForFile(context, "${context.packageName}.updates", file)
+                context.startActivity(
+                    Intent(Intent.ACTION_VIEW)
+                        .setDataAndType(uri, "application/vnd.android.package-archive")
+                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK),
+                )
+            }.onFailure {
+                _state.value = AppUpdateState.Failed("Couldn't download the update: ${it.message}")
+            }
+        }
+    }
+
+    private fun canInstall() = context.packageManager.canRequestPackageInstalls()
+
+    companion object {
+        private const val LAST_CHECK = "last-check"
+        private const val DAY_MS = 24 * 60 * 60 * 1000L
+    }
+}

@@ -62,6 +62,9 @@ import dev.veena.app.DayPart
 import dev.veena.app.Season
 import dev.veena.app.PlayerViewModel
 import dev.veena.app.R
+import dev.veena.app.VeenaApp
+import dev.veena.app.AppUpdateState
+import dev.veena.app.AppUpdater
 import dev.veena.app.Settings
 import dev.veena.app.ThemeMode
 
@@ -84,6 +87,8 @@ fun SettingsScreen(viewModel: PlayerViewModel, onBack: () -> Unit, onLogs: () ->
     var brickNote by remember { mutableStateOf<String?>(null) }
     val scroll = TopAppBarDefaults.exitUntilCollapsedScrollBehavior(rememberTopAppBarState())
     val uriHandler = LocalUriHandler.current
+    val updater = (LocalContext.current.applicationContext as VeenaApp).updater
+    val appUpdate by updater.state.collectAsStateWithLifecycle()
     val resolver = LocalContext.current.contentResolver
     // The system's own file picker: the listener chooses where the backup goes.
     val backUp = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
@@ -395,10 +400,19 @@ fun SettingsScreen(viewModel: PlayerViewModel, onBack: () -> Unit, onLogs: () ->
 
             group("About") {
                 listOf<@Composable () -> Unit>(
-                    { Item(index = 0, count = 3, icon = R.drawable.ic_info, title = "Veena Music", subtitle = "Version ${BuildConfig.VERSION_NAME}") },
                     {
                         Item(
-                            index = 1, count = 3,
+                            index = 0, count = 4,
+                            icon = R.drawable.ic_info,
+                            title = "Veena Music",
+                            subtitle = "Version ${BuildConfig.VERSION_NAME}" +
+                                if (updater.build.isNotEmpty()) " · build ${updater.build}" else " · development build",
+                        )
+                    },
+                    { AppUpdateItem(updater, appUpdate) },
+                    {
+                        Item(
+                            index = 2, count = 4,
                             icon = R.drawable.ic_license,
                             title = "Licence",
                             subtitle = "© 2026 HarryL0L · Free software under the GNU GPL, version 3 or later",
@@ -407,7 +421,7 @@ fun SettingsScreen(viewModel: PlayerViewModel, onBack: () -> Unit, onLogs: () ->
                     },
                     {
                         Item(
-                            index = 2, count = 3,
+                            index = 3, count = 4,
                             icon = R.drawable.ic_bug,
                             title = "Logs",
                             subtitle = "What Veena did recently, to copy when something goes wrong",
@@ -589,4 +603,50 @@ private fun Card(index: Int, count: Int, content: @Composable () -> Unit) {
 private fun size(bytes: Long): String = when {
     bytes >= 1024L * 1024 * 1024 -> "%.1f GB".format(bytes / (1024.0 * 1024 * 1024)).replace(".0 ", " ")
     else -> "${bytes / (1024 * 1024)} MB"
+}
+
+/** "Check for updates" for the app itself, and the download when there is one. */
+@Composable
+private fun AppUpdateItem(updater: AppUpdater, state: AppUpdateState) {
+    val busy = state is AppUpdateState.Checking || state is AppUpdateState.Downloading
+    val size = { info: uniffi.veena_ffi.AppUpdateInfo -> "%.0f MB".format(info.sizeBytes.toLong() / 1_000_000.0) }
+    Item(
+        index = 1, count = 4,
+        icon = R.drawable.ic_restore,
+        title = when (state) {
+            is AppUpdateState.Available -> "New version ready"
+            is AppUpdateState.Downloading -> "Downloading the new version…"
+            is AppUpdateState.Installing -> "Install the new version"
+            else -> "Check for updates"
+        },
+        subtitle = when (state) {
+            AppUpdateState.Idle -> "Looks for a newer Veena once a day, too."
+            AppUpdateState.Checking -> "Checking…"
+            is AppUpdateState.UpToDate ->
+                if (state.info.known) "You have the newest version." else "Development build. The newest is ${state.info.latest}: ${state.info.title}"
+            is AppUpdateState.Available -> "${state.info.title} · ${state.info.date} · ${size(state.info)}. Tap to download and install."
+            is AppUpdateState.Downloading -> "${(state.fraction * 100).toInt()}% of ${size(state.info)}"
+            is AppUpdateState.Installing -> "If Android's installer didn't open, tap here."
+            is AppUpdateState.Failed -> state.message
+        },
+        onClick = {
+            when (state) {
+                is AppUpdateState.Available, is AppUpdateState.Installing -> updater.install()
+                is AppUpdateState.Checking, is AppUpdateState.Downloading -> {}
+                else -> updater.check()
+            }
+        },
+        trailing = when {
+            state is AppUpdateState.Downloading -> {
+                { CircularProgressIndicator(progress = { state.fraction }, modifier = Modifier.size(24.dp), strokeWidth = 3.dp) }
+            }
+            busy -> {
+                { CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 3.dp) }
+            }
+            state is AppUpdateState.Available -> {
+                { FilledTonalButton(onClick = { updater.install() }) { Text("Update") } }
+            }
+            else -> null
+        },
+    )
 }

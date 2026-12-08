@@ -124,6 +124,26 @@ fun VeenaScreen(viewModel: PlayerViewModel) {
     }
     var addingToPlaylist by remember { mutableStateOf<TrackInfo?>(null) }
 
+    // A newer Veena, found by the daily check: say so once.
+    val updater = (LocalContext.current.applicationContext as dev.veena.app.VeenaApp).updater
+    val appUpdate by updater.state.collectAsStateWithLifecycle()
+    var updateShown by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(appUpdate is dev.veena.app.AppUpdateState.Available) {
+        if (appUpdate is dev.veena.app.AppUpdateState.Available && !updateShown) {
+            updateShown = true
+            val result = snackbars.showSnackbar(
+                "A new version of Veena is ready",
+                actionLabel = "Update",
+                withDismissAction = true,
+                duration = SnackbarDuration.Long,
+            )
+            if (result == SnackbarResult.ActionPerformed) {
+                showSettings = true
+                updater.install()
+            }
+        }
+    }
+
     LaunchedEffect(message) {
         message?.let {
             val result = if (it.error) {

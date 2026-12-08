@@ -11,6 +11,7 @@
 //! manifest.json.sig   base64 Ed25519 signature of the exact bytes of manifest.json
 //! ```
 
+mod app;
 mod install;
 mod keys;
 mod manifest;
@@ -18,6 +19,7 @@ mod state;
 
 use std::path::PathBuf;
 
+pub use app::{AppDownload, AppRelease, NIGHTLY_URL, check_app, download_app, parse_release};
 pub use install::{Report, Updater, load_installed};
 pub use keys::{generate_signing_key, parse_public_key, parse_signing_key, public_key_of, sign};
 pub use manifest::{Manifest, ManifestEntry, PluginSettings, compare_versions, sha256_hex};

@@ -25,6 +25,9 @@ android {
             providers.gradleProperty(name).orElse(providers.environmentVariable(env)).getOrElse("")
         buildConfigField("String", "UPDATE_URL", "\"${setting("veena.updateUrl", "VEENA_UPDATE_URL")}\"")
         buildConfigField("String", "UPDATE_KEY", "\"${setting("veena.updateKey", "VEENA_UPDATE_KEY")}\"")
+        // The commit this build was made from (GitHub sets GITHUB_SHA), so the
+        // app can tell whether a newer build is out. Empty for local builds.
+        buildConfigField("String", "COMMIT", "\"${setting("veena.commit", "GITHUB_SHA")}\"")
     }
 
     // The release key comes from the environment (GitHub secrets in CI).

@@ -22,6 +22,7 @@ slint::include_modules!();
 mod ambience;
 mod mpris;
 mod system_theme;
+mod update;
 
 use ambience::{AmbienceSettings, Moment};
 
@@ -97,6 +98,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if options.screenshot.is_none() {
         check_brick_updates(veena.clone());
     }
+    update::start(&window, options.screenshot.is_none());
 
     if let Some(shot) = options.screenshot.clone() {
         run_screenshot(&window, shot, options);

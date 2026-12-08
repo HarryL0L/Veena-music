@@ -19,6 +19,8 @@ class VeenaApp : Application() {
         private set
     lateinit var settings: Settings
         private set
+    lateinit var updater: AppUpdater
+        private set
 
     override fun onCreate() {
         super.onCreate()
@@ -37,6 +39,8 @@ class VeenaApp : Application() {
         hub = PlayerHub(veena)
         library = LibraryHub(veena, hub)
         BrickUpdateWorker.schedule(this)
+        updater = AppUpdater(this)
+        updater.checkNowAndThen()
     }
 
     /**

@@ -128,6 +128,8 @@ component NavItem inherits Rectangle {
     in property <image> icon;
     in property <string> label;
     in property <bool> selected;
+    // A small dot on the icon, for something waiting there.
+    in property <bool> badge;
     callback clicked;
     height: 64px;
     width: 80px;
@@ -145,6 +147,14 @@ component NavItem inherits Rectangle {
                 Icon {
                     source: root.icon;
                     tint: root.selected ? Theme.accent : Theme.muted;
+                }
+                if root.badge: Rectangle {
+                    x: parent.width - 18px;
+                    y: 4px;
+                    width: 8px;
+                    height: 8px;
+                    border-radius: 4px;
+                    background: Theme.accent;
                 }
             }
         }
@@ -1380,7 +1390,7 @@ component LibraryPage inherits Rectangle {
         }
         if root.list == 5: ScrollView {
             vertical-stretch: 1;
-            viewport-height: wrapped.preferred-height;
+            content-height: wrapped.preferred-height;
             wrapped := WrappedView {
                 // Room for the scroll bar.
                 width: parent.width - 16px;
@@ -1652,6 +1662,12 @@ component SettingsPage inherits Rectangle {
     in-out property <string> restore-path;
     callback back-up();
     callback restore(string);
+    // App updates: what the row says, and the button's label ("" while busy).
+    in property <string> app-version;
+    in property <string> app-update-title;
+    in property <string> app-update-note;
+    in property <string> app-update-action;
+    callback app-update();
     callback set-cache-limit(int);
     callback clear-kept();
     property <bool> confirm-clear;
@@ -2061,6 +2077,67 @@ component SettingsPage inherits Rectangle {
                         alignment: center;
                         Text { text: "Logs"; color: Theme.on-surface; font-size: 16px; }
                         Text { text: "What Veena did recently, to copy when something doesn't play."; color: Theme.muted; font-size: 13px; }
+                    }
+                }
+            }
+            Text {
+                text: "About";
+                color: Theme.accent;
+                font-weight: 700;
+                height: 48px;
+                vertical-alignment: center;
+            }
+            Rectangle {
+                height: 72px;
+                border-radius: 4px;
+                border-top-left-radius: Theme.radius;
+                border-top-right-radius: Theme.radius;
+                background: Theme.surface-container;
+                HorizontalLayout {
+                    padding: 16px;
+                    spacing: 16px;
+                    Rectangle {
+                        width: 40px;
+                        height: 40px;
+                        border-radius: 20px;
+                        background: Theme.accent-container;
+                        Icon { source: @image-url("icons/info.svg"); tint: Theme.accent; width: 22px; height: 22px; }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Text { text: "Veena Music"; color: Theme.on-surface; font-size: 16px; }
+                        Text { text: root.app-version; color: Theme.muted; font-size: 13px; }
+                    }
+                }
+            }
+            Rectangle {
+                min-height: 72px;
+                border-radius: 4px;
+                border-bottom-left-radius: Theme.radius;
+                border-bottom-right-radius: Theme.radius;
+                background: Theme.surface-container;
+                HorizontalLayout {
+                    padding: 16px;
+                    spacing: 16px;
+                    Rectangle {
+                        width: 40px;
+                        height: 40px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 20px;
+                        background: Theme.accent-container;
+                        Icon { source: @image-url("icons/restore.svg"); tint: Theme.accent; width: 22px; height: 22px; }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 2px;
+                        horizontal-stretch: 1;
+                        Text { text: root.app-update-title; color: Theme.on-surface; font-size: 16px; }
+                        Text { text: root.app-update-note; color: Theme.muted; font-size: 13px; wrap: word-wrap; }
+                    }
+                    if root.app-update-action != "": Chip {
+                        y: (parent.height - self.height) / 2;
+                        label: root.app-update-action;
+                        clicked => { root.app-update(); }
                     }
                 }
             }
@@ -3052,6 +3129,11 @@ export component AppWindow inherits Window {
     callback set-sleep(int);
     callback check-bricks();
     callback refresh-logs();
+    in property <string> app-version;
+    in property <string> app-update-title: "Check for updates";
+    in property <string> app-update-note;
+    in property <string> app-update-action: "Check";
+    callback app-update();
     callback back-up();
     callback restore(string);
 
@@ -3108,7 +3190,7 @@ export component AppWindow inherits Window {
                     HorizontalLayout { alignment: center; NavItem { icon: @image-url("icons/home.svg"); label: "Home"; selected: root.page == 0; clicked => { root.page = 0; } } }
                     HorizontalLayout { alignment: center; NavItem { icon: @image-url("icons/search.svg"); label: "Search"; selected: root.page == 1; clicked => { root.page = 1; root.search-focus += 1; } } }
                     HorizontalLayout { alignment: center; NavItem { icon: @image-url("icons/library_music.svg"); label: "Library"; selected: root.page == 2; clicked => { root.page = 2; } } }
-                    HorizontalLayout { alignment: center; NavItem { icon: @image-url("icons/settings.svg"); label: "Settings"; selected: root.page == 3; clicked => { root.page = 3; } } }
+                    HorizontalLayout { alignment: center; NavItem { icon: @image-url("icons/settings.svg"); label: "Settings"; selected: root.page == 3; badge: root.app-update-action == "Update"; clicked => { root.page = 3; } } }
                 }
 
                 // Page
@@ -3218,6 +3300,11 @@ export component AppWindow inherits Window {
                         restore-path <=> root.restore-path;
                         back-up => { root.back-up(); }
                         restore(p) => { root.restore(p); }
+                        app-version: root.app-version;
+                        app-update-title: root.app-update-title;
+                        app-update-note: root.app-update-note;
+                        app-update-action: root.app-update-action;
+                        app-update => { root.app-update(); }
                         check-bricks => { root.check-bricks(); }
                         show-logs => {
                             root.refresh-logs();

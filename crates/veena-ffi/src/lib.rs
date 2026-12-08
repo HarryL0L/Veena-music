@@ -201,6 +201,77 @@ impl veena_plugin::TokenMinter for MinterAdapter {
     }
 }
 
+/// Whether a newer build of the app is out.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct AppUpdateInfo {
+    pub available: bool,
+    /// The running build knows its commit (development builds don't, so
+    /// they can't tell whether they are older).
+    pub known: bool,
+    /// Short commit of the running build, and of the newest.
+    pub current: String,
+    pub latest: String,
+    /// The change the newest build brought, and when (YYYY-MM-DD).
+    pub title: String,
+    pub date: String,
+    /// Size of the download for this device; 0 when there is none.
+    pub size_bytes: u64,
+}
+
+/// Hears how much of an app update has arrived.
+#[uniffi::export(callback_interface)]
+pub trait DownloadProgress: Send + Sync {
+    fn on_progress(&self, received: u64, total: u64);
+}
+
+fn short(commit: &str) -> String {
+    commit.chars().take(7).collect()
+}
+
+/// Ask GitHub whether there is a newer build than `current_commit` (the one
+/// this app was built from), with `asset` as the file for this device
+/// (e.g. "veena-arm64.apk"). Blocks; call it off the main thread.
+#[uniffi::export]
+pub fn check_app_update(
+    current_commit: String,
+    asset: String,
+) -> Result<AppUpdateInfo, VeenaError> {
+    let release = veena_updater::check_app(&asset).map_err(VeenaError::new)?;
+    Ok(AppUpdateInfo {
+        available: release.is_newer_than(&current_commit) && release.download.is_some(),
+        known: !current_commit.trim().is_empty(),
+        current: short(current_commit.trim()),
+        latest: short(&release.commit),
+        title: release.title,
+        date: release.date,
+        size_bytes: release.download.map_or(0, |d| d.size),
+    })
+}
+
+/// Download the newest build's `asset` to `dest`, checking it against the
+/// hash GitHub publishes. Blocks; call it off the main thread.
+#[uniffi::export]
+pub fn download_app_update(
+    asset: String,
+    dest: String,
+    progress: Box<dyn DownloadProgress>,
+) -> Result<(), VeenaError> {
+    let release = veena_updater::check_app(&asset).map_err(VeenaError::new)?;
+    let download = release
+        .download
+        .ok_or_else(|| VeenaError::new(format!("the newest build has no {asset}")))?;
+    let total = download.size;
+    let mut last = 0u64;
+    veena_updater::download_app(&download, std::path::Path::new(&dest), &mut |n| {
+        // Every half megabyte is plenty for a progress bar.
+        if n - last >= 512 * 1024 || n == total {
+            last = n;
+            progress.on_progress(n, total);
+        }
+    })
+    .map_err(VeenaError::new)
+}
+
 /// Let bricks ask the app for proof-of-origin tokens.
 #[uniffi::export]
 pub fn set_token_minter(minter: Box<dyn TokenMinter>) {
