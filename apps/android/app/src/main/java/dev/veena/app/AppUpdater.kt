@@ -76,6 +76,9 @@ class AppUpdater(private val context: Context) {
 
     /** Check quietly once a day, when the app opens; failures stay quiet. */
     fun checkNowAndThen() {
+        // An update downloaded earlier has been installed (or given up on)
+        // by the time Veena starts again; Update downloads afresh anyway.
+        File(context.cacheDir, "updates").deleteRecursively()
         val last = prefs.getLong(LAST_CHECK, 0)
         if (BuildConfig.COMMIT.isEmpty() || System.currentTimeMillis() - last < DAY_MS) return
         val asset = asset ?: return
