@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build the Rust core for Android and generate its Kotlin bindings.
 # Needs: the Android NDK (ANDROID_NDK_HOME), cargo-ndk, Rust Android targets.
-#   rustup target add aarch64-linux-android x86_64-linux-android
+#   rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
 #   cargo install cargo-ndk
 set -euo pipefail
 cd "$(dirname "$0")"

@@ -54,6 +54,7 @@ class AppUpdater(private val context: Context) {
     private val asset: String? = when {
         Build.SUPPORTED_ABIS.contains("arm64-v8a") -> "veena-arm64.apk"
         Build.SUPPORTED_ABIS.contains("x86_64") -> "veena-x86_64.apk"
+        Build.SUPPORTED_ABIS.contains("armeabi-v7a") -> "veena-armv7.apk"
         else -> null
     }
 

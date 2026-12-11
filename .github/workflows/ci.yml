@@ -43,7 +43,7 @@ jobs:
           java-version: 17
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android, x86_64-linux-android
+          targets: aarch64-linux-android, armv7-linux-androideabi, x86_64-linux-android
       - uses: Swatinem/rust-cache@v2
       - name: Install cargo-ndk and ALSA headers
         # The bindings generator runs on the build machine and links its audio library.
@@ -51,8 +51,8 @@ jobs:
           sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
           cargo install --locked cargo-ndk
       - name: Build the Rust core and Kotlin bindings
-        # Phones (arm64) and emulators (x86_64).
-        run: ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" ABIS="arm64-v8a x86_64" apps/android/build-rust.sh
+        # Phones (arm64), older 32-bit phones (armeabi-v7a) and emulators (x86_64).
+        run: ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" ABIS="arm64-v8a armeabi-v7a x86_64" apps/android/build-rust.sh
       - name: Unpack the signing key
         # From the repository's secrets; without them the APK uses a debug key.
         env:
@@ -76,6 +76,7 @@ jobs:
           out=apps/android/app/build/outputs/apk/release
           mkdir -p dist
           cp "$out/app-arm64-v8a-release.apk" dist/veena-arm64.apk
+          cp "$out/app-armeabi-v7a-release.apk" dist/veena-armv7.apk
           cp "$out/app-x86_64-release.apk" dist/veena-x86_64.apk
           ls -l dist
       - uses: actions/upload-artifact@v7
@@ -139,7 +140,7 @@ jobs:
           gh release delete nightly --yes --cleanup-tag || true
           {
             printf 'Built from %s.\n\n%s\n\n' "${GITHUB_SHA::7}" "$(printf '%s' "$MESSAGE" | head -1)"
-            printf -- '- **Phone:** veena-arm64.apk (the x86_64 one is for emulators)\n'
+            printf -- '- **Phone:** veena-arm64.apk (most phones), veena-armv7.apk (older 32-bit phones; the x86_64 one is for emulators)\n'
             printf -- '- **Linux:** veena-music-linux-x86_64.tar.gz (most PCs) or veena-music-linux-aarch64.tar.gz (ARM: Raspberry Pi, Asahi, ARM laptops). Unpack, then run ./install.sh\n'
           } > notes.md
           gh release create nightly dist/* --prerelease --title "Nightly build" \

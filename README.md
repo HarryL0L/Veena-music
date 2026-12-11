@@ -44,7 +44,7 @@ No account. No tracking. Your library stays on your device.
 
 ## Get started
 
-**Android** — install `veena-arm64.apk` (Android 8.0 or later).
+**Android** — install `veena-arm64.apk` (Android 8.0 or later), or `veena-armv7.apk` on older 32-bit phones.
 
 **Linux** — unpack `veena-music-linux-x86_64.tar.gz` or
 `veena-music-linux-aarch64.tar.gz` and run `./install.sh`. No administrator
