@@ -73,7 +73,7 @@ run by an engine in the core, so the same brick works on both platforms.
 Bricks fill three slots: search, audio links and lyrics. When one fails,
 the next is tried. See [Writing a Veena plugin](plugins/README.md).
 
-**Building.** Requires Rust 1.88 or newer and, on Linux, the ALSA
+**Building.** Requires Rust 1.95 or newer and, on Linux, the ALSA
 development files (`libasound2-dev` and `pkg-config` on Debian and Ubuntu).
 
 ```sh
