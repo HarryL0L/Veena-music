@@ -7,11 +7,32 @@ import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.size
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -22,36 +43,34 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawOutline
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
-import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.drawText
-import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import kotlin.math.PI
-import kotlin.math.atan2
-import kotlin.math.cos
-import kotlin.math.exp
+import dev.veena.app.R
 import kotlin.math.pow
-import kotlin.math.sin
-import kotlin.random.Random
 
 /** How slowly the connection animation plays: raise it to study the motion. */
 private const val PACE = 1f
+
+/** How long a connection is shown in the player bar, in milliseconds. */
+const val ARRIVAL_SHOWN_MS = 3400L
 
 
 /** What was just connected for listening. */
@@ -119,271 +138,197 @@ fun rememberAudioArrivals(): MutableState<AudioArrival?> {
     return arrival
 }
 
-/** How long the whole thing lasts, in seconds. */
-private const val TOTAL = 3.4f
+/** The icon for what was connected. */
+internal fun Listening.icon(): Int = when (this) {
+    Listening.WIRED -> R.drawable.ic_cable
+    Listening.HEADPHONES -> R.drawable.ic_headphones
+    Listening.EARBUDS -> R.drawable.ic_earbuds
+}
 
-/** Where the icon sits, and where the string is plucked, as a share of its length. */
-private const val ICON_AT = 0.1f
-private const val PLUCK_AT = 0.3f
+/** Words for a message when nothing is playing. */
+internal fun AudioArrival.sentence(): String = when (kind) {
+    Listening.WIRED -> "Headphones plugged in"
+    Listening.HEADPHONES, Listening.EARBUDS -> "Connected to ${name ?: "Bluetooth"}"
+}
 
-/** The string is plucked at this moment, once whatever was connected has arrived. */
-private fun pluckTime(kind: Listening) = if (kind == Listening.WIRED) 0.62f else 0.66f
+private fun AudioArrival.label(): String = name ?: when (kind) {
+    Listening.WIRED -> "Wired"
+    Listening.HEADPHONES -> "Bluetooth headphones"
+    Listening.EARBUDS -> "Bluetooth earbuds"
+}
 
 /**
- * Something to listen with was just connected: a string across the top of
- * the screen forms (from the cable, or from a scatter of signal), the
- * headphones or earbuds land on it, and it's plucked like a veena's string.
- * Everything is drawn from one clock, so nothing recomposes while it plays.
+ * The artist line, which steps aside for a moment to name what was just
+ * connected.
  */
 @Composable
-fun AudioArrivalOverlay(arrival: AudioArrival?, onDone: () -> Unit, modifier: Modifier = Modifier) {
+fun ArtistOrArrival(artist: String, arrival: AudioArrival?, style: TextStyle) {
+    AnimatedContent(
+        targetState = arrival,
+        transitionSpec = {
+            (slideInVertically(spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMediumLow)) { it / 2 } + fadeIn(tween(220)))
+                .togetherWith(slideOutVertically(tween(180)) { -it / 2 } + fadeOut(tween(120)))
+        },
+        contentKey = { it?.id },
+        label = "artist",
+    ) { shown ->
+        if (shown == null) {
+            Text(artist, maxLines = 1, overflow = TextOverflow.Ellipsis, style = style)
+        } else {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Icon(painterResource(shown.kind.icon()), contentDescription = null, modifier = Modifier.size(16.dp))
+                Text(shown.label(), maxLines = 1, overflow = TextOverflow.Ellipsis, style = style.copy(fontWeight = FontWeight.SemiBold))
+            }
+        }
+    }
+}
+
+/**
+ * A small badge that springs onto the corner of the song's cover, in one of
+ * Material's soft shapes, turning slowly while it's there.
+ */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+fun ArrivalBadge(arrival: AudioArrival?, ring: Color, modifier: Modifier = Modifier, size: Dp = 26.dp) {
+    var shown by remember { mutableStateOf(arrival) }
+    val grow = remember { Animatable(0f) }
+    LaunchedEffect(arrival?.id) {
+        if (arrival != null) {
+            shown = arrival
+            grow.snapTo(0f)
+            grow.animateTo(1f, spring(0.45f, Spring.StiffnessLow / (PACE * PACE)))
+        } else {
+            grow.animateTo(0f, tween((220 * PACE).toInt()))
+            shown = null
+        }
+    }
+    val current = shown ?: return
+    val turn by rememberInfiniteTransition(label = "badge").animateFloat(
+        0f,
+        360f,
+        infiniteRepeatable(tween((16_000 * PACE).toInt(), easing = LinearEasing)),
+        label = "turn",
+    )
+    val color = LocalContentColor.current
+    val shape = MaterialShapes.Cookie4Sided.toShape()
+    Box(
+        modifier
+            .size(size)
+            .graphicsLayer {
+                val g = grow.value
+                scaleX = g
+                scaleY = g
+                rotationZ = (1f - g) * -70f
+            }
+            // Drawn rather than clipped: Android 8 can't clip to curvy outlines.
+            .drawWithCache {
+                val inner = shape.createOutline(this.size, layoutDirection, this)
+                val ringWidth = 2.5.dp.toPx()
+                val outerSize = androidx.compose.ui.geometry.Size(this.size.width + ringWidth * 2, this.size.height + ringWidth * 2)
+                val outer = shape.createOutline(outerSize, layoutDirection, this)
+                onDrawBehind {
+                    rotate(turn) {
+                        translate(-ringWidth, -ringWidth) { drawOutline(outer, ring) }
+                        drawOutline(inner, color)
+                    }
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(painterResource(current.kind.icon()), contentDescription = null, modifier = Modifier.size(size * 0.62f), tint = ring)
+    }
+}
+
+/**
+ * Light running along the progress line: one pulse down a cable, a few
+ * packets for Bluetooth, or one from each end for earbuds that meet in the
+ * middle. Drawn from one clock, so nothing else redraws while it runs.
+ */
+@Composable
+fun ArrivalPulse(arrival: AudioArrival?, ring: Color, modifier: Modifier = Modifier) {
     val current = arrival ?: return
-    val context = LocalContext.current
-    val still = remember { prefersStill(context) }
     var time by remember(current.id) { mutableFloatStateOf(0f) }
     LaunchedEffect(current.id) {
         val start = withFrameNanos { it }
-        while (time < TOTAL) {
+        while (time < PULSE_SECONDS) {
             val now = withFrameNanos { it }
             time = (now - start) / 1e9f / PACE
         }
-        onDone()
     }
-    val colors = MaterialTheme.colorScheme
-    val measurer = rememberTextMeasurer()
-    val titleStyle = MaterialTheme.typography.titleMedium.copy(color = colors.onSurface)
-    val nameStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.onSurfaceVariant)
-    val title = when (current.kind) {
-        Listening.WIRED -> "Headphones plugged in"
-        Listening.HEADPHONES -> "Headphones connected"
-        Listening.EARBUDS -> "Earbuds connected"
-    }
-    val name = current.name ?: if (current.kind == Listening.WIRED) "Wired" else "Bluetooth"
-    val motes = remember(current.id) { Motes(Random(current.id)) }
-    val string = remember { Path() }
-    Canvas(modifier.fillMaxWidth().statusBarsPadding().height(112.dp)) {
+    // The bar's own text colour stands out on both parts of the line; a rim
+    // of the bar's colour keeps it apart from the light part.
+    val core = LocalContentColor.current
+    val glow = core
+    val rim = ring
+    Canvas(modifier) {
         val t = time
-        val enter = ease((t / 0.3f).coerceIn(0f, 1f))
-        val exit = ease(((t - (TOTAL - 0.7f)) / 0.7f).coerceIn(0f, 1f))
-        val alpha = 1f - exit
-        // A soft veil so the words read over anything.
-        drawRect(
-            Brush.verticalGradient(
-                0f to colors.surface.copy(alpha = 0.94f * enter * alpha),
-                0.7f to colors.surface.copy(alpha = 0.75f * enter * alpha),
-                1f to Color.Transparent,
-            ),
-        )
-        val left = 24.dp.toPx()
-        val right = size.width - 24.dp.toPx()
-        val y0 = size.height - 30.dp.toPx()
-        val vibe = Vibration(t - pluckTime(current.kind), amplitude = if (still) 0f else 14.dp.toPx())
-        fun xAt(u: Float) = left + (right - left) * u
-        fun yAt(u: Float) = y0 + vibe.at(u)
-
-        val iconSize = 30.dp.toPx()
-        // How far along the string is drawn: the cable arrives from the right; the
-        // string pulls back into the icon as it leaves.
-        val reach = 1f - exit * (1f - ICON_AT)
-        val sag: (Float) -> Float
-        val drawnTo: Float
-        if (current.kind == Listening.WIRED) {
-            val travel = if (still) 1f else ((t - 0.1f) / 0.5f).coerceIn(0f, 1f)
-            val p = 1f - (1f - travel).pow(3)
-            // The cable hangs loose as it comes in, then snaps tight.
-            val slack = 18.dp.toPx() * (1f - p)
-            sag = { u -> slack * sin(PI.toFloat() * ((u - ICON_AT) / (1f - ICON_AT)).coerceIn(0f, 1f)) }
-            drawnTo = 1f
-            val from = 1f - (1f - ICON_AT) * p
-            stringPath(string, from, reach, ::xAt) { u -> yAt(u) + sag(u) }
-            drawString(string, colors.primary, colors.tertiary, alpha, left, right)
-            if (p < 1f) drawJack(Offset(xAt(from), yAt(from) + sag(from)), colors.primary, colors.onSurface, iconSize)
-        } else {
-            sag = { 0f }
-            drawnTo = reach
-            // Signal motes gather into the string, starting near the icon.
-            val formed = if (still) 1f else ((t - 0.42f) / 0.2f).coerceIn(0f, 1f)
-            if (formed < 1f) {
-                for (i in 0 until motes.count) {
-                    val u = motes.u[i]
-                    val q = ease(((t - 0.05f - u * 0.3f) / 0.35f).coerceIn(0f, 1f))
-                    val target = Offset(xAt(u), yAt(u))
-                    val from = target + Offset(motes.dx[i] * 60.dp.toPx(), motes.dy[i] * 34.dp.toPx())
-                    val at = from + (target - from) * q
-                    drawCircle(colors.primary.copy(alpha = q * (1f - formed) * alpha), 2.2.dp.toPx(), at)
-                }
-            }
-            stringPath(string, 0f, drawnTo, ::xAt, ::yAt)
-            drawString(string, colors.primary, colors.tertiary, alpha * formed, left, right)
-        }
-
-        // The icon rides the string.
-        val iconU = ICON_AT
-        val iconPos = Offset(xAt(iconU), yAt(iconU) + sag(iconU))
-        val iconScale = (1f - 0.35f * exit)
+        if (t >= PULSE_SECONDS) return@Canvas
+        val y = size.height / 2
+        val w = size.width
         when (current.kind) {
-            Listening.WIRED, Listening.HEADPHONES -> {
-                val drop = if (current.kind == Listening.HEADPHONES && !still) {
-                    val d = ((t - 0.3f) / 0.4f).coerceIn(0f, 1f)
-                    (1f - backOut(d)) * -26.dp.toPx() to d
-                } else 0f to 1f
-                val pop = if (current.kind == Listening.WIRED) enter else drop.second
-                translate(iconPos.x - iconSize / 2, iconPos.y - iconSize * 0.72f + drop.first) {
-                    scale(iconScale * (0.5f + 0.5f * pop), Offset(iconSize / 2, iconSize * 0.72f)) {
-                        drawHeadphones(iconSize, colors.onSurface.copy(alpha = alpha * pop.coerceIn(0f, 1f)))
-                    }
-                }
-                // A ring where the cable clicks in.
-                val click = t - 0.6f
-                if (current.kind == Listening.WIRED && click in 0f..0.45f && !still) {
-                    val c = click / 0.45f
-                    drawCircle(
-                        colors.primary.copy(alpha = (1f - c) * alpha),
-                        radius = iconSize * (0.3f + 0.9f * ease(c)),
-                        center = iconPos,
-                        style = Stroke(2.dp.toPx()),
-                    )
-                }
+            Listening.WIRED -> comet(ease(window(t, 0.15f, 1.1f)) * w, y, +1f, core, glow, rim, fade(t, 0.15f, 1.25f))
+            Listening.HEADPHONES -> for (i in 0 until 3) {
+                val from = 0.15f + i * 0.2f
+                packet(easeInOut(window(t, from, 0.85f)) * w, y, core, glow, rim, fade(t, from, from + 0.85f))
             }
             Listening.EARBUDS -> {
-                // Two buds slide in along the string from either end and meet.
-                val g = if (still) 1f else ((t - 0.2f) / 0.46f).coerceIn(0f, 1f)
-                val e = backOut(g)
-                val uA = 0f + (iconU - 0.03f) * e
-                val uB = 1f - (1f - iconU - 0.03f) * e
-                for ((u, mirrored) in listOf(uA to false, uB to true)) {
-                    val pos = Offset(xAt(u), yAt(u))
-                    val slope = vibe.slope(u) / (right - left)
-                    val tilt = Math.toDegrees(atan2(slope, 1f).toDouble()).toFloat()
-                    scale(iconScale, pos) {
-                        drawEarbud(pos - Offset(0f, iconSize * 0.3f), iconSize, colors.onSurface.copy(alpha = alpha * ease(g * 3f).coerceIn(0f, 1f)), mirrored, tilt)
-                    }
+                val meet = ease(window(t, 0.15f, 0.75f))
+                val a = fade(t, 0.15f, 0.9f)
+                comet(meet * w / 2, y, +1f, core, glow, rim, a)
+                comet(w - meet * w / 2, y, -1f, core, glow, rim, a)
+                val burst = window(t, 0.85f, 0.6f)
+                if (burst > 0f && burst < 1f) {
+                    drawCircle(
+                        glow.copy(alpha = (1f - burst) * 0.9f),
+                        radius = 4.dp.toPx() + 14.dp.toPx() * ease(burst),
+                        center = Offset(w / 2, y),
+                        style = Stroke(2.dp.toPx()),
+                    )
+                    drawCircle(rim.copy(alpha = 1f - burst), radius = 6.5.dp.toPx() * (1f - burst), center = Offset(w / 2, y))
+                    drawCircle(core.copy(alpha = 1f - burst), radius = 4.5.dp.toPx() * (1f - burst), center = Offset(w / 2, y))
                 }
             }
         }
-
-        // The words, rising in once it has landed.
-        val words = ease(((t - 0.35f) / 0.4f).coerceIn(0f, 1f)) * alpha
-        if (words > 0f) {
-            val textLeft = xAt(ICON_AT) + iconSize
-            val width = (right - textLeft).toInt().coerceAtLeast(1)
-            val rise = (1f - words) * 8.dp.toPx()
-            val top = y0 - 64.dp.toPx() + rise
-            val titleLayout = measurer.measure(title, titleStyle, maxLines = 1, overflow = TextOverflow.Ellipsis, constraints = Constraints(maxWidth = width))
-            val nameLayout = measurer.measure(name, nameStyle, maxLines = 1, overflow = TextOverflow.Ellipsis, constraints = Constraints(maxWidth = width))
-            drawText(titleLayout, topLeft = Offset(textLeft, top), alpha = words)
-            drawText(nameLayout, topLeft = Offset(textLeft, top + titleLayout.size.height), alpha = words)
-        }
     }
 }
 
-/** Fixed scatter for the signal motes. */
-private class Motes(r: Random) {
-    val count = 44
-    val u = FloatArray(count) { it / (count - 1f) }
-    val dx = FloatArray(count) { r.nextFloat() * 2f - 1f }
-    val dy = FloatArray(count) { r.nextFloat() * 2f - 1f }
-}
+private const val PULSE_SECONDS = 1.8f
 
-/**
- * A string plucked at [PLUCK_AT]: the sum of its overtones, each fading
- * faster than the one below, so it rings like a real string.
- */
-private class Vibration(private val since: Float, amplitude: Float) {
-    private val gain: Float
-    init {
-        var peak = 0f
-        for (k in 1..HARMONICS) peak += sin(k * PI.toFloat() * PLUCK_AT).pow(2) / (k * k)
-        gain = if (since <= 0f) 0f else amplitude * exp(-since / 0.75f) / peak
-    }
+/** How far through [length] seconds starting at [from] we are, 0 to 1. */
+private fun window(t: Float, from: Float, length: Float) = ((t - from) / length).coerceIn(0f, 1f)
 
-    private fun term(k: Int): Float =
-        sin(k * PI.toFloat() * PLUCK_AT) / (k * k) *
-            cos(2f * PI.toFloat() * FUNDAMENTAL * k * since) * exp(-(k - 1) * since / 0.35f)
-
-    fun at(u: Float): Float {
-        if (gain == 0f) return 0f
-        var y = 0f
-        for (k in 1..HARMONICS) y += term(k) * sin(k * PI.toFloat() * u)
-        return y * gain
-    }
-
-    /** How steep the string is at [u], per unit of length. */
-    fun slope(u: Float): Float {
-        if (gain == 0f) return 0f
-        var d = 0f
-        for (k in 1..HARMONICS) d += term(k) * k * PI.toFloat() * cos(k * PI.toFloat() * u)
-        return d * gain
-    }
-
-    companion object {
-        const val HARMONICS = 7
-        /** Slow enough to see: about two and a half swings a second. */
-        const val FUNDAMENTAL = 2.4f
-    }
-}
-
-private fun stringPath(path: Path, from: Float, to: Float, x: (Float) -> Float, y: (Float) -> Float) {
-    path.reset()
-    if (to <= from) return
-    val steps = 72
-    for (i in 0..steps) {
-        val u = from + (to - from) * i / steps
-        if (i == 0) path.moveTo(x(u), y(u)) else path.lineTo(x(u), y(u))
-    }
-}
-
-private fun DrawScope.drawString(path: Path, from: Color, to: Color, alpha: Float, left: Float, right: Float) {
-    if (alpha <= 0f) return
-    val brush = Brush.horizontalGradient(listOf(from, to), startX = left, endX = right)
-    drawPath(path, brush, alpha = 0.18f * alpha, style = Stroke(7.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
-    drawPath(path, brush, alpha = alpha, style = Stroke(2.4.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
-}
-
-/** The plug at the end of an arriving cable, pointing the way it travels (left). */
-private fun DrawScope.drawJack(tip: Offset, body: Color, ring: Color, s: Float) {
-    drawRoundRect(body, Offset(tip.x, tip.y - s * 0.12f), Size(s * 0.42f, s * 0.24f), CornerRadius(s * 0.06f))
-    drawRoundRect(ring, Offset(tip.x - s * 0.2f, tip.y - s * 0.05f), Size(s * 0.24f, s * 0.1f), CornerRadius(s * 0.05f))
+/** Fades in quickly at [from] and out towards [to]. */
+private fun fade(t: Float, from: Float, to: Float): Float {
+    val inn = ((t - from) / 0.12f).coerceIn(0f, 1f)
+    val out = ((to - t) / 0.25f).coerceIn(0f, 1f)
+    return inn * out
 }
 
 private fun ease(x: Float) = 1f - (1f - x).pow(3)
 
-/** Overshoots a little, then settles. */
-private fun backOut(x: Float): Float {
-    val c = 1.9f
-    val p = x - 1f
-    return 1f + (c + 1f) * p * p * p + c * p * p
-}
+private fun easeInOut(x: Float) = if (x < 0.5f) 4f * x * x * x else 1f - (-2f * x + 2f).pow(3) / 2f
 
-private fun prefersStill(context: Context): Boolean = android.provider.Settings.Global.getFloat(
-    context.contentResolver,
-    android.provider.Settings.Global.ANIMATOR_DURATION_SCALE,
-    1f,
-) == 0f
-
-private fun DrawScope.drawHeadphones(s: Float, color: Color) {
-    drawArc(
-        color,
-        startAngle = 180f,
-        sweepAngle = 180f,
-        useCenter = false,
-        topLeft = Offset(s * 0.2f, s * 0.18f),
-        size = Size(s * 0.6f, s * 0.6f),
-        style = Stroke(s * 0.08f, cap = StrokeCap.Round),
+/** A bright head with a tail behind it; [dir] is +1 moving right, -1 moving left. */
+private fun DrawScope.comet(x: Float, y: Float, dir: Float, core: Color, glow: Color, rim: Color, alpha: Float) {
+    if (alpha <= 0f) return
+    val tail = 64.dp.toPx()
+    drawCircle(Brush.radialGradient(listOf(glow.copy(alpha = 0.35f * alpha), Color.Transparent), Offset(x, y), 16.dp.toPx()), 16.dp.toPx(), Offset(x, y))
+    drawLine(
+        Brush.horizontalGradient(listOf(core.copy(alpha = 0f), core.copy(alpha = 0.9f * alpha)), startX = x - dir * tail, endX = x),
+        Offset(x - dir * tail, y),
+        Offset(x, y),
+        strokeWidth = 5.dp.toPx(),
+        cap = StrokeCap.Round,
     )
-    val cup = Size(s * 0.17f, s * 0.3f)
-    val corner = CornerRadius(s * 0.07f)
-    drawRoundRect(color, Offset(s * 0.165f, s * 0.48f), cup, corner)
-    drawRoundRect(color, Offset(s * 0.665f, s * 0.48f), cup, corner)
+    drawCircle(rim.copy(alpha = alpha), 6.5.dp.toPx(), Offset(x, y))
+    drawCircle(core.copy(alpha = alpha), 4.5.dp.toPx(), Offset(x, y))
 }
 
-private fun DrawScope.drawEarbud(at: Offset, s: Float, color: Color, mirrored: Boolean, tilt: Float) {
-    translate(at.x, at.y) {
-        rotate(tilt + if (mirrored) -14f else 14f, Offset.Zero) {
-            // The stem, then the round part that sits in the ear.
-            val dir = if (mirrored) 1f else -1f
-            drawRoundRect(color, Offset(-s * 0.06f + dir * s * 0.03f, 0f), Size(s * 0.12f, s * 0.42f), CornerRadius(s * 0.06f))
-            drawCircle(color, radius = s * 0.17f, center = Offset(-dir * s * 0.03f, 0f))
-        }
-    }
+/** A short bright dash, for Bluetooth's packets. */
+private fun DrawScope.packet(x: Float, y: Float, core: Color, glow: Color, rim: Color, alpha: Float) {
+    if (alpha <= 0f) return
+    val half = 8.dp.toPx()
+    drawCircle(Brush.radialGradient(listOf(glow.copy(alpha = 0.3f * alpha), Color.Transparent), Offset(x, y), 15.dp.toPx()), 15.dp.toPx(), Offset(x, y))
+    drawLine(rim.copy(alpha = alpha), Offset(x - half, y), Offset(x + half, y), strokeWidth = 9.dp.toPx(), cap = StrokeCap.Round)
+    drawLine(core.copy(alpha = alpha), Offset(x - half, y), Offset(x + half, y), strokeWidth = 5.dp.toPx(), cap = StrokeCap.Round)
 }

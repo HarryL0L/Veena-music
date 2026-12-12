@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -72,6 +73,7 @@ import coil3.compose.AsyncImage
 import dev.veena.app.PlayerViewModel
 import dev.veena.app.R
 import dev.veena.app.Section
+import kotlinx.coroutines.delay
 import uniffi.veena_ffi.PlayState
 import uniffi.veena_ffi.PlayerState
 import uniffi.veena_ffi.SearchSuggestion
@@ -123,6 +125,20 @@ fun VeenaScreen(viewModel: PlayerViewModel) {
         previous = previous.dropLast(1)
     }
     var addingToPlaylist by remember { mutableStateOf<TrackInfo?>(null) }
+
+    // Headphones or earbuds just connected: the player bar shows it for a
+    // moment, or a message does when nothing is playing.
+    var arrival by rememberAudioArrivals()
+    LaunchedEffect(arrival?.id) {
+        val now = arrival ?: return@LaunchedEffect
+        if (player.current == null) {
+            arrival = null
+            snackbars.showSnackbar(now.sentence())
+        } else {
+            delay(ARRIVAL_SHOWN_MS)
+            arrival = null
+        }
+    }
 
     // A newer Veena, found by the daily check: say so once.
     val updater = (LocalContext.current.applicationContext as dev.veena.app.VeenaApp).updater
@@ -261,6 +277,7 @@ fun VeenaScreen(viewModel: PlayerViewModel) {
             if (player.current != null) {
                 NowPlayingBar(
                     player = player,
+                    arrival = arrival,
                     onToggle = viewModel::togglePause,
                     onNext = viewModel::next,
                     onPrevious = viewModel::previous,
@@ -315,10 +332,6 @@ fun VeenaScreen(viewModel: PlayerViewModel) {
             lyrics = lyrics,
         )
     }
-
-    // Headphones or earbuds just connected: a short animation at the top.
-    var arrival by rememberAudioArrivals()
-    AudioArrivalOverlay(arrival, onDone = { arrival = null })
 }
 
 /** What a song row can do, shared by every list of songs. */
@@ -615,6 +628,7 @@ internal fun Artwork(url: String?, sizeDp: Int, modifier: Modifier = Modifier.si
 @Composable
 private fun NowPlayingBar(
     player: PlayerState,
+    arrival: AudioArrival?,
     onToggle: () -> Unit,
     onNext: () -> Unit,
     onPrevious: () -> Unit,
@@ -657,16 +671,18 @@ private fun NowPlayingBar(
     ) {
         Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Artwork(track.artwork, 48)
+                Box {
+                    Artwork(track.artwork, 48)
+                    ArrivalBadge(
+                        arrival,
+                        ring = MaterialTheme.colorScheme.primaryContainer,
+                        modifier = Modifier.align(Alignment.BottomEnd).offset(x = 7.dp, y = 7.dp),
+                    )
+                }
                 Spacer(Modifier.width(12.dp))
                 Column(Modifier.weight(1f)) {
                     Text(track.title, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
-                    Text(
-                        track.artist ?: "",
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
+                    ArtistOrArrival(track.artist ?: "", arrival, MaterialTheme.typography.bodyMedium)
                 }
                 IconButton(onClick = onPrevious) { Icon(painterResource(R.drawable.ic_skip_previous), contentDescription = "Previous") }
                 FilledIconButton(onClick = onToggle, modifier = Modifier.size(52.dp)) {
@@ -683,7 +699,10 @@ private fun NowPlayingBar(
             } else {
                 0f
             }
-            LinearWavyProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
+            Box {
+                LinearWavyProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
+                ArrivalPulse(arrival, MaterialTheme.colorScheme.primaryContainer, Modifier.matchParentSize())
+            }
             Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text(formatTime(player.positionMs.toLong()), style = MaterialTheme.typography.labelSmall)
                 Text(
