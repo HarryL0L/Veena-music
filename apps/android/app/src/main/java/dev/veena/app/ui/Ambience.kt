@@ -18,12 +18,14 @@ import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.Matrix
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathOperation
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
@@ -234,7 +236,11 @@ private class Seeds {
     private val r = Random(1729)
     val stars = Array(48) { floatArrayOf(r.nextFloat(), r.nextFloat() * 0.72f, 0.7f + r.nextFloat() * 1.4f, 0.6f + r.nextFloat() * 2f, r.nextFloat() * 6.28f) }
     val particles = Array(36) { FloatArray(6) { r.nextFloat() } }
-    /** Shapes drawn many times, made once at unit size and scaled when drawn. */
+    /**
+     * Shapes drawn many times, made once at unit size. Draw them through
+     * [sized]: older Android versions (8.x on many phones) smear a unit-size
+     * path that's scaled up while drawing into dark blobs.
+     */
     val leaf = Path().apply {
         moveTo(-0.5f, 0f)
         quadraticTo(0f, -0.45f, 0.5f, 0f)
@@ -257,6 +263,16 @@ private class Seeds {
         op(b, puff(0.76f, 0.08f, 0.2f), PathOperation.Union)
     }
     val clouds = Array(4) { floatArrayOf(r.nextFloat(), 0.12f + r.nextFloat() * 0.3f, 0.7f + r.nextFloat() * 0.6f, 4f + r.nextFloat() * 6f) }
+
+    private val scaled = HashMap<Pair<Path, Float>, Path>()
+
+    /** [shape] at its drawn size in pixels, made once per size. */
+    fun sized(shape: Path, scale: Float): Path = scaled.getOrPut(shape to scale) {
+        Path().apply {
+            addPath(shape)
+            transform(Matrix().apply { scale(scale, scale) })
+        }
+    }
 }
 
 // ---------------------------------------------------------------- Sky
@@ -352,10 +368,7 @@ private fun DrawScope.drawSunAndMoon(seeds: Seeds, hour: Float, t: Float) {
         val r = 14.dp.toPx()
         val glow = 56.dp.toPx()
         drawCircle(Brush.radialGradient(listOf(Color(0x55E8E6FF).copy(alpha = 0.33f * fade), Color.Transparent), c, glow), glow, c)
-        withTransform({
-            translate(c.x, c.y)
-            scale(r, r, Offset.Zero)
-        }) { drawPath(seeds.crescent, Color(0xFFF6F2DE).copy(alpha = fade)) }
+        translate(c.x, c.y) { drawPath(seeds.sized(seeds.crescent, r), Color(0xFFF6F2DE).copy(alpha = fade)) }
     }
 }
 
@@ -369,10 +382,7 @@ private fun DrawScope.drawClouds(seeds: Seeds, t: Float, hour: Float, night: Flo
         val span = size.width + w * 2
         val x = ((c[0] * span + t * c[3].dp.toPx()) % span) - w
         val y = size.height * c[1]
-        withTransform({
-            translate(x, y)
-            scale(w, w, Offset.Zero)
-        }) { drawPath(seeds.cloud, tint.copy(alpha = alpha)) }
+        translate(x, y) { drawPath(seeds.sized(seeds.cloud, w), tint.copy(alpha = alpha)) }
     }
 }
 
@@ -432,8 +442,7 @@ private fun DrawScope.drawLeaves(seeds: Seeds, t: Float) {
         withTransform({
             translate(c.x, c.y)
             rotate(angle, Offset.Zero)
-            scale(len, len, Offset.Zero)
-        }) { drawPath(seeds.leaf, color.copy(alpha = 0.92f)) }
+        }) { drawPath(seeds.sized(seeds.leaf, len), color.copy(alpha = 0.92f)) }
         rotate(angle, c) {
             drawLine(lerp(color, Color.Black, 0.3f), Offset(c.x - len / 2, c.y), Offset(c.x + len * 0.6f, c.y), strokeWidth = 0.8.dp.toPx())
         }
