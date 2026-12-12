@@ -85,6 +85,15 @@ private val BLUETOOTH_TYPES = buildSet {
 /** Android doesn't say earbuds or headphones without asking for more access, so go by the name. */
 private val EARBUD_NAMES = Regex("bud|pods|earbud|\\btws\\b|ear ?fit|freeclip|liberty|elite", RegexOption.IGNORE_CASE)
 
+/**
+ * A name worth showing. The headphone jack has no real name: phones report
+ * the driver's ("h2w") or the phone's own model, so it's left out.
+ */
+private fun nameOf(device: AudioDeviceInfo): String? {
+    if (device.type == AudioDeviceInfo.TYPE_WIRED_HEADSET || device.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES) return null
+    return device.productName?.toString()?.trim()?.takeIf { it.isNotEmpty() && it != Build.MODEL && !it.equals("h2w", ignoreCase = true) }
+}
+
 internal fun kindOf(type: Int, name: String?): Listening? = when (type) {
     in WIRED_TYPES -> Listening.WIRED
     in BLUETOOTH_TYPES -> if (name != null && EARBUD_NAMES.containsMatchIn(name)) Listening.EARBUDS else Listening.HEADPHONES
@@ -110,7 +119,7 @@ fun rememberAudioArrivals(): MutableState<AudioArrival?> {
                     .filter { it.isSink && it.id !in already }
                     .onEach { already += it.id }
                     .firstOrNull { kindOf(it.type, null) != null } ?: return
-                val name = device.productName?.toString()?.takeIf { it.isNotBlank() && it != Build.MODEL }
+                val name = nameOf(device)
                 val kind = kindOf(device.type, name) ?: return
                 val key = "$kind $name"
                 val now = System.currentTimeMillis()
