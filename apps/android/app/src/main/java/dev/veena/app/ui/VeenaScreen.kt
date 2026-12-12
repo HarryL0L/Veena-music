@@ -699,10 +699,7 @@ private fun NowPlayingBar(
             } else {
                 0f
             }
-            Box {
-                LinearWavyProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
-                ArrivalPulse(arrival, MaterialTheme.colorScheme.primaryContainer, Modifier.matchParentSize())
-            }
+            LinearWavyProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
             Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text(formatTime(player.positionMs.toLong()), style = MaterialTheme.typography.labelSmall)
                 Text(

@@ -21,7 +21,6 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -38,21 +37,14 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawOutline
-import androidx.compose.ui.graphics.drawscope.DrawScope
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
@@ -64,7 +56,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.veena.app.R
-import kotlin.math.pow
 
 /** How slowly the connection animation plays: raise it to study the motion. */
 private const val PACE = 1f
@@ -237,98 +228,4 @@ fun ArrivalBadge(arrival: AudioArrival?, ring: Color, modifier: Modifier = Modif
     ) {
         Icon(painterResource(current.kind.icon()), contentDescription = null, modifier = Modifier.size(size * 0.62f), tint = ring)
     }
-}
-
-/**
- * Light running along the progress line: one pulse down a cable, a few
- * packets for Bluetooth, or one from each end for earbuds that meet in the
- * middle. Drawn from one clock, so nothing else redraws while it runs.
- */
-@Composable
-fun ArrivalPulse(arrival: AudioArrival?, ring: Color, modifier: Modifier = Modifier) {
-    val current = arrival ?: return
-    var time by remember(current.id) { mutableFloatStateOf(0f) }
-    LaunchedEffect(current.id) {
-        val start = withFrameNanos { it }
-        while (time < PULSE_SECONDS) {
-            val now = withFrameNanos { it }
-            time = (now - start) / 1e9f / PACE
-        }
-    }
-    // The bar's own text colour stands out on both parts of the line; a rim
-    // of the bar's colour keeps it apart from the light part.
-    val core = LocalContentColor.current
-    val glow = core
-    val rim = ring
-    Canvas(modifier) {
-        val t = time
-        if (t >= PULSE_SECONDS) return@Canvas
-        val y = size.height / 2
-        val w = size.width
-        when (current.kind) {
-            Listening.WIRED -> comet(ease(window(t, 0.15f, 1.1f)) * w, y, +1f, core, glow, rim, fade(t, 0.15f, 1.25f))
-            Listening.HEADPHONES -> for (i in 0 until 3) {
-                val from = 0.15f + i * 0.2f
-                packet(easeInOut(window(t, from, 0.85f)) * w, y, core, glow, rim, fade(t, from, from + 0.85f))
-            }
-            Listening.EARBUDS -> {
-                val meet = ease(window(t, 0.15f, 0.75f))
-                val a = fade(t, 0.15f, 0.9f)
-                comet(meet * w / 2, y, +1f, core, glow, rim, a)
-                comet(w - meet * w / 2, y, -1f, core, glow, rim, a)
-                val burst = window(t, 0.85f, 0.6f)
-                if (burst > 0f && burst < 1f) {
-                    drawCircle(
-                        glow.copy(alpha = (1f - burst) * 0.9f),
-                        radius = 4.dp.toPx() + 14.dp.toPx() * ease(burst),
-                        center = Offset(w / 2, y),
-                        style = Stroke(2.dp.toPx()),
-                    )
-                    drawCircle(rim.copy(alpha = 1f - burst), radius = 6.5.dp.toPx() * (1f - burst), center = Offset(w / 2, y))
-                    drawCircle(core.copy(alpha = 1f - burst), radius = 4.5.dp.toPx() * (1f - burst), center = Offset(w / 2, y))
-                }
-            }
-        }
-    }
-}
-
-private const val PULSE_SECONDS = 1.8f
-
-/** How far through [length] seconds starting at [from] we are, 0 to 1. */
-private fun window(t: Float, from: Float, length: Float) = ((t - from) / length).coerceIn(0f, 1f)
-
-/** Fades in quickly at [from] and out towards [to]. */
-private fun fade(t: Float, from: Float, to: Float): Float {
-    val inn = ((t - from) / 0.12f).coerceIn(0f, 1f)
-    val out = ((to - t) / 0.25f).coerceIn(0f, 1f)
-    return inn * out
-}
-
-private fun ease(x: Float) = 1f - (1f - x).pow(3)
-
-private fun easeInOut(x: Float) = if (x < 0.5f) 4f * x * x * x else 1f - (-2f * x + 2f).pow(3) / 2f
-
-/** A bright head with a tail behind it; [dir] is +1 moving right, -1 moving left. */
-private fun DrawScope.comet(x: Float, y: Float, dir: Float, core: Color, glow: Color, rim: Color, alpha: Float) {
-    if (alpha <= 0f) return
-    val tail = 64.dp.toPx()
-    drawCircle(Brush.radialGradient(listOf(glow.copy(alpha = 0.35f * alpha), Color.Transparent), Offset(x, y), 16.dp.toPx()), 16.dp.toPx(), Offset(x, y))
-    drawLine(
-        Brush.horizontalGradient(listOf(core.copy(alpha = 0f), core.copy(alpha = 0.9f * alpha)), startX = x - dir * tail, endX = x),
-        Offset(x - dir * tail, y),
-        Offset(x, y),
-        strokeWidth = 5.dp.toPx(),
-        cap = StrokeCap.Round,
-    )
-    drawCircle(rim.copy(alpha = alpha), 6.5.dp.toPx(), Offset(x, y))
-    drawCircle(core.copy(alpha = alpha), 4.5.dp.toPx(), Offset(x, y))
-}
-
-/** A short bright dash, for Bluetooth's packets. */
-private fun DrawScope.packet(x: Float, y: Float, core: Color, glow: Color, rim: Color, alpha: Float) {
-    if (alpha <= 0f) return
-    val half = 8.dp.toPx()
-    drawCircle(Brush.radialGradient(listOf(glow.copy(alpha = 0.3f * alpha), Color.Transparent), Offset(x, y), 15.dp.toPx()), 15.dp.toPx(), Offset(x, y))
-    drawLine(rim.copy(alpha = alpha), Offset(x - half, y), Offset(x + half, y), strokeWidth = 9.dp.toPx(), cap = StrokeCap.Round)
-    drawLine(core.copy(alpha = alpha), Offset(x - half, y), Offset(x + half, y), strokeWidth = 5.dp.toPx(), cap = StrokeCap.Round)
 }
