@@ -315,6 +315,10 @@ fun VeenaScreen(viewModel: PlayerViewModel) {
             lyrics = lyrics,
         )
     }
+
+    // Headphones or earbuds just connected: a short animation at the top.
+    var arrival by rememberAudioArrivals()
+    AudioArrivalOverlay(arrival, onDone = { arrival = null })
 }
 
 /** What a song row can do, shared by every list of songs. */
