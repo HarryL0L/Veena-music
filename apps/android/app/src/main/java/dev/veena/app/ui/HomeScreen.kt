@@ -57,9 +57,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.drawOutline
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -423,9 +426,15 @@ private fun ExploreGrid(onSearch: (String?) -> Unit) {
                                     .size(84.dp)
                                     .align(Alignment.BottomEnd)
                                     .offset(x = 18.dp, y = 22.dp)
-                                    .graphicsLayer { rotationZ = if (i % 2 == 0) spin else -spin }
-                                    .clip(genre.shape)
-                                    .background(content.copy(alpha = 0.16f)),
+                                    // Drawn rather than clipped: Android 8 can't clip to
+                                    // these curvy outlines and showed nothing.
+                                    .drawWithCache {
+                                        val outline = genre.shape.createOutline(size, layoutDirection, this)
+                                        val tint = content.copy(alpha = 0.16f)
+                                        onDrawBehind {
+                                            rotate(if (i % 2 == 0) spin else -spin) { drawOutline(outline, tint) }
+                                        }
+                                    },
                             )
                             Text(
                                 genre.name,
