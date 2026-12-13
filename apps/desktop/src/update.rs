@@ -164,12 +164,30 @@ fn download(weak: Weak<AppWindow>) {
 
 /// Download, unpack and install the newest build over this one.
 fn install(progress: Progress) -> Result<(), String> {
-    let dir = std::env::temp_dir().join(format!("veena-update-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("Couldn't make a folder for it: {e}"))?;
+    let dir = private_dir().map_err(|e| format!("Couldn't make a folder for it: {e}"))?;
     let result = install_from(&dir, progress);
     let _ = std::fs::remove_dir_all(&dir);
     result
+}
+
+/// A new folder in the temporary directory that only this user can enter.
+/// The shared temporary directory is writable by everyone, so the name is
+/// unguessable and the folder must not exist already: another user's folder
+/// (or link) of the same name is never reused.
+fn private_dir() -> std::io::Result<PathBuf> {
+    use std::hash::{BuildHasher, RandomState};
+    use std::os::unix::fs::DirBuilderExt;
+    let mut last = None;
+    for attempt in 0..8u32 {
+        let random = RandomState::new().hash_one((std::process::id(), attempt));
+        let dir = std::env::temp_dir().join(format!("veena-update-{random:016x}"));
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::ErrorKind::AlreadyExists.into()))
 }
 
 fn install_from(dir: &Path, progress: Progress) -> Result<(), String> {
@@ -246,6 +264,17 @@ mod tests {
     fn names_the_archive_for_this_computer() {
         let name = asset();
         assert!(name.starts_with("veena-music-linux-") && name.ends_with(".tar.gz"));
+    }
+
+    #[test]
+    fn makes_a_fresh_private_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let (a, b) = (private_dir().unwrap(), private_dir().unwrap());
+        assert_ne!(a, b);
+        let mode = std::fs::metadata(&a).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        let _ = std::fs::remove_dir(&a);
+        let _ = std::fs::remove_dir(&b);
     }
 
     #[test]

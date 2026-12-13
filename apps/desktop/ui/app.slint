@@ -2188,7 +2188,8 @@ component SeekBar inherits Rectangle {
     area := TouchArea {
         mouse-cursor: pointer;
         pointer-event(e) => {
-            if (e.kind == PointerEventKind.up) {
+            // Only the main button seeks; a right or middle click does nothing.
+            if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
                 root.released(clamp(self.mouse-x / root.width, 0, 1));
             }
         }

@@ -78,6 +78,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         queue_shown: None,
         lyric_lines: Rc::new(VecModel::default()),
         heard_at: (0, Instant::now()),
+        seek_target: None,
         sleep: None,
         wrapped: veena.wrapped(veena.this_year()),
     }));
@@ -178,6 +179,9 @@ pub(crate) struct Ui {
     lyric_lines: Rc<VecModel<LyricLine>>,
     /// The last position the player reported, and when.
     heard_at: (u64, Instant),
+    /// Where the last relative seek was sent (for which song, and when), so
+    /// quick repeated presses add up before the player reports it back.
+    seek_target: Option<(Option<String>, u64, Instant)>,
     sleep: Option<Sleep>,
     /// The year shown in Wrapped, summed up.
     wrapped: WrappedInfo,
@@ -478,8 +482,10 @@ impl Ui {
         };
         window.set_picks_a(model(a));
         window.set_picks_b(model(b));
-        if let Some(t) = self.current() {
-            window.set_now(self.song(t, &liked, &kept));
+        match self.current() {
+            Some(t) => window.set_now(self.song(t, &liked, &kept)),
+            // Nothing playing: no old cover or artist left in the player bar.
+            None => window.set_now(Song::default()),
         }
         window.set_usage(
             format!(
@@ -531,6 +537,13 @@ impl Ui {
         let new_key = current.as_ref().map(key);
         let changed = new_key != self.playing_key;
         self.playing_key = new_key;
+        // The seek has landed (or the song changed): count from what the
+        // player reports again.
+        if let Some((for_key, at, _)) = &self.seek_target
+            && (*for_key != self.playing_key || self.state.position_ms.abs_diff(*at) < 1500)
+        {
+            self.seek_target = None;
+        }
 
         if self.state.state == PlayState::Playing && PAUSE_ON_START.with(|p| p.replace(false)) {
             background(&self.veena, |v| v.pause());
@@ -595,6 +608,22 @@ impl Ui {
         self.kept = self.veena.cached_tracks();
         self.refresh_lists();
         self.show_lyrics();
+    }
+
+    /// Seek `delta_ms` from where the song is, or from where the previous
+    /// relative seek is headed when the player has not reported it yet.
+    fn seek_by(&mut self, delta_ms: i64) {
+        let base = match &self.seek_target {
+            Some((for_key, at, when))
+                if *for_key == self.playing_key && when.elapsed() < Duration::from_secs(2) =>
+            {
+                *at
+            }
+            _ => self.position_now(),
+        };
+        let at = (base as i64 + delta_ms).max(0) as u64;
+        self.seek_target = Some((self.playing_key.clone(), at, Instant::now()));
+        background(&self.veena, move |v| v.seek(at));
     }
 
     /// Where the song is now: the last reported position plus the time
@@ -1096,12 +1125,7 @@ fn connect(window: &AppWindow, ui: &Rc<RefCell<Ui>>) {
             });
         })
     });
-    window.on_seek_by(|delta| {
-        with_ui(|ui| {
-            let at = (ui.state.position_ms as i64 + delta as i64).max(0) as u64;
-            background(&ui.veena, move |v| v.seek(at));
-        })
-    });
+    window.on_seek_by(|delta| with_ui(|ui| ui.seek_by(delta as i64)));
     window.on_set_volume(|volume| {
         with_ui(|ui| {
             if let Some(w) = ui.window.upgrade() {
@@ -1360,7 +1384,10 @@ fn ambience_settings(w: &AppWindow) -> AmbienceSettings {
 fn scan_music(veena: &Arc<Veena>, w: &AppWindow) {
     let folder = expand_home(w.get_music_folder().trim());
     w.set_scanning(true);
-    background(veena, move |v| {
+    // Scanning can take a while; it gets its own thread so player commands
+    // queued behind it are not held up.
+    let v = veena.clone();
+    std::thread::spawn(move || {
         v.set_music_folders(vec![folder.to_string_lossy().into_owned()]);
         let files = v.local_tracks();
         let _ = slint::invoke_from_event_loop(move || {
@@ -1396,10 +1423,25 @@ fn show_moment(w: &AppWindow) {
     w.set_scene_label(label.into());
 }
 
-/// Run a player command off the window's thread.
+type Job = Box<dyn FnOnce() + Send>;
+
+/// Run a player command off the window's thread. Commands run one at a
+/// time, in the order given, on one long-lived thread, so the core sees
+/// them in the order the listener made them.
 pub(crate) fn background(veena: &Arc<Veena>, f: impl FnOnce(&Veena) + Send + 'static) {
+    static WORKER: OnceLock<Mutex<std::sync::mpsc::Sender<Job>>> = OnceLock::new();
+    let worker = WORKER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        std::thread::spawn(move || {
+            for job in rx {
+                // One failing command must not stop the ones after it.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+            }
+        });
+        Mutex::new(tx)
+    });
     let veena = veena.clone();
-    std::thread::spawn(move || f(&veena));
+    let _ = worker.lock().unwrap().send(Box::new(move || f(&veena)));
 }
 
 fn search(query: String) {
@@ -1720,8 +1762,18 @@ fn toggle_like(ui: &mut Ui, track: Option<TrackInfo>) {
 
 type Pixels = SharedPixelBuffer<Rgba8Pixel>;
 
-fn art_cache() -> &'static Mutex<HashMap<String, Option<Pixels>>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Option<Pixels>>>> = OnceLock::new();
+/// A picture in the cache: on its way, arrived, or failed (and when).
+enum Art {
+    Loading,
+    Ready(Pixels),
+    Failed(Instant),
+}
+
+/// How long after a failed fetch a picture is tried again.
+const ART_RETRY: Duration = Duration::from_secs(60);
+
+fn art_cache() -> &'static Mutex<HashMap<String, Art>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Art>>> = OnceLock::new();
     CACHE.get_or_init(Default::default)
 }
 
@@ -1733,15 +1785,18 @@ fn art(url: Option<&str>) -> Image {
     };
     let mut cache = art_cache().lock().unwrap();
     match cache.get(url) {
-        Some(Some(pixels)) => Image::from_rgba8(pixels.clone()),
-        Some(None) => Image::default(), // loading or failed
-        None => {
-            cache.insert(url.to_string(), None);
+        Some(Art::Ready(pixels)) => Image::from_rgba8(pixels.clone()),
+        Some(Art::Loading) => Image::default(),
+        // Failed recently: wait a while before asking again.
+        Some(Art::Failed(when)) if when.elapsed() < ART_RETRY => Image::default(),
+        _ => {
+            cache.insert(url.to_string(), Art::Loading);
             let url = url.to_string();
             std::thread::spawn(move || {
                 let pixels = fetch_art(&url);
                 let ok = pixels.is_some();
-                art_cache().lock().unwrap().insert(url, pixels);
+                let art = pixels.map_or_else(|| Art::Failed(Instant::now()), Art::Ready);
+                art_cache().lock().unwrap().insert(url, art);
                 if ok {
                     let _ = slint::invoke_from_event_loop(|| with_ui(|ui| ui.refresh_lists()));
                 }
@@ -1794,7 +1849,7 @@ fn accent_from(url: Option<&str>) {
         // Wait for the picture if it is still downloading.
         let mut pixels = None;
         for _ in 0..40 {
-            if let Some(Some(p)) = art_cache().lock().unwrap().get(&url) {
+            if let Some(Art::Ready(p)) = art_cache().lock().unwrap().get(&url) {
                 pixels = Some(p.clone());
                 break;
             }

@@ -635,8 +635,17 @@ impl log::Log for StderrLogger {
     }
 
     fn log(&self, record: &log::Record) {
-        if self.enabled(record.metadata()) {
-            eprintln!("[{}] {}", record.level(), record.args());
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        use std::io::{IsTerminal, Write};
+        let mut err = std::io::stderr().lock();
+        if terminal::raw_mode() && err.is_terminal() {
+            // Raw mode turns off the terminal's own `\n` to `\r\n`; clear
+            // the status line first, it is drawn again on the next update.
+            let _ = write!(err, "\r\x1b[2K[{}] {}\r\n", record.level(), record.args());
+        } else {
+            let _ = writeln!(err, "[{}] {}", record.level(), record.args());
         }
     }
 

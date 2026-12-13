@@ -1,6 +1,7 @@
 //! Interactive terminal front end: key controls and a live status line.
 
 use std::io::{IsTerminal, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -92,18 +93,29 @@ fn spawn_key_reader() -> mpsc::UnboundedReceiver<KeyEvent> {
     rx
 }
 
+/// Whether the terminal is in raw mode, where a bare `\n` moves down without
+/// returning to the start of the line.
+static RAW: AtomicBool = AtomicBool::new(false);
+
+/// Whether lines written to the terminal now need `\r\n` endings.
+pub fn raw_mode() -> bool {
+    RAW.load(Ordering::Relaxed)
+}
+
 /// Puts the terminal in raw mode and restores it when dropped.
 struct RawMode;
 
 impl RawMode {
     fn enable() -> Result<Self> {
         terminal::enable_raw_mode()?;
+        RAW.store(true, Ordering::Relaxed);
         Ok(Self)
     }
 }
 
 impl Drop for RawMode {
     fn drop(&mut self) {
+        RAW.store(false, Ordering::Relaxed);
         let _ = terminal::disable_raw_mode();
     }
 }
@@ -252,8 +264,13 @@ impl Screen {
             Repeat::All => flags.push_str("  repeat all"),
             Repeat::One => flags.push_str("  repeat one"),
         }
+        let status = format!(" {icon}  {progress}   {flags}");
+        // A line wider than the terminal wraps, and redrawing in place would
+        // then leave a stale copy behind each time.
+        let width = terminal::size().map_or(usize::MAX, |(cols, _)| cols as usize);
+        let status = fit(&status, width);
         let mut out = std::io::stdout().lock();
-        let _ = write!(out, "\r\x1b[2K {icon}  {progress}   {flags}");
+        let _ = write!(out, "\r\x1b[2K{status}");
         let _ = out.flush();
     }
 
@@ -264,6 +281,20 @@ impl Screen {
             let _ = out.flush();
         }
     }
+}
+
+/// `text` cut to fit in fewer than `width` columns (the last column is left
+/// free so the cursor never wraps). The status line's symbols are one column
+/// each, except the play/pause icons, which some terminals draw two wide.
+fn fit(text: &str, width: usize) -> &str {
+    let mut columns = 0;
+    for (i, c) in text.char_indices() {
+        columns += if matches!(c, '▶' | '⏸') { 2 } else { 1 };
+        if columns >= width {
+            return &text[..i];
+        }
+    }
+    text
 }
 
 /// Format a duration as `m:ss`, or `h:mm:ss` from one hour.
@@ -279,8 +310,16 @@ pub fn format_time(duration: Duration) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::format_time;
+    use super::{fit, format_time};
     use std::time::Duration;
+
+    #[test]
+    fn fits_the_status_to_the_terminal() {
+        assert_eq!(fit(" ■  0:05   vol 50%", 80), " ■  0:05   vol 50%");
+        assert_eq!(fit(" ■  0:05   vol 50%", 8), " ■  0:0");
+        assert_eq!(fit(" ▶  0:05", 5), " ▶ ");
+        assert_eq!(fit("abc", 0), "");
+    }
 
     #[test]
     fn formats_time() {
