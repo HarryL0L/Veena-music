@@ -184,6 +184,9 @@ pub fn scan(roots: &[PathBuf]) -> Vec<Track> {
         .flat_map(|root| WalkDir::new(root).follow_links(true))
         .filter_map(|entry| entry.ok())
         .filter(|entry| entry.file_type().is_file() && LocalSource::is_audio(entry.path()))
+        // Track ids are paths as text: a name that is not valid UTF-8 would
+        // be listed but could never be found again to play.
+        .filter(|entry| entry.path().to_str().is_some())
         .map(|entry| entry.into_path())
         .collect();
     paths.sort();
@@ -445,6 +448,24 @@ mod tests {
         let all = block_on(source.search(""));
         assert_eq!(all.unwrap().len(), 2);
 
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn leaves_out_files_whose_names_are_not_text() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = std::env::temp_dir().join(format!("veena-local-utf8-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Fine.mp3"), b"").unwrap();
+        let odd = dir.join(std::ffi::OsStr::from_bytes(b"Caf\xe9.mp3"));
+        if std::fs::write(&odd, b"").is_err() {
+            // Some file systems refuse such names outright.
+            return std::fs::remove_dir_all(dir).unwrap();
+        }
+        let tracks = scan(std::slice::from_ref(&dir));
+        let titles: Vec<&str> = tracks.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(titles, ["Fine"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

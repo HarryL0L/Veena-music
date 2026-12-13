@@ -93,28 +93,9 @@ impl Library {
     /// Open the library stored at `path`, or start an empty one.
     pub fn open(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
-        let data = match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-                let aside = path.with_extension("damaged.json");
-                log::warn!("library file unreadable ({e}); kept as {}", aside.display());
-                let _ = fs::rename(&path, aside);
-                Data::default()
-            }),
-            Err(_) => Data::default(),
-        };
+        let data = load(&path, "library file");
         let stats_path = path.with_file_name("stats.json");
-        let stats = match fs::read(&stats_path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-                let aside = stats_path.with_extension("damaged.json");
-                log::warn!(
-                    "listening counts unreadable ({e}); kept as {}",
-                    aside.display()
-                );
-                let _ = fs::rename(&stats_path, aside);
-                Stats::default()
-            }),
-            Err(_) => Stats::default(),
-        };
+        let stats = load(&stats_path, "listening counts");
         Self {
             path,
             data: Mutex::new(data),
@@ -500,6 +481,24 @@ impl Library {
     }
 }
 
+/// Read a saved file, or start fresh when there is none. A file that
+/// cannot be read or understood is set aside first, so the next save does
+/// not write over it.
+fn load<T: Default + serde::de::DeserializeOwned>(path: &Path, what: &str) -> T {
+    let problem = match fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(data) => return data,
+            Err(e) => e.to_string(),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return T::default(),
+        Err(e) => e.to_string(),
+    };
+    let aside = path.with_extension("damaged.json");
+    log::warn!("{what} unreadable ({problem}); kept as {}", aside.display());
+    let _ = fs::rename(path, aside);
+    T::default()
+}
+
 fn save(path: &Path, data: &impl Serialize) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
@@ -548,6 +547,21 @@ mod tests {
     fn temp_path(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("veena-library-{name}-{}", new_id()));
         dir.join("library.json")
+    }
+
+    /// A library file that exists but cannot be read is not written over.
+    #[test]
+    fn sets_aside_a_file_it_cannot_read() {
+        let path = temp_path("unreadable");
+        // A directory where the file should be: reading it fails, but not
+        // with "not found".
+        fs::create_dir_all(path.join("inside")).unwrap();
+        let lib = Library::open(&path);
+        lib.set_liked(entry("a"), true);
+        let aside = path.with_extension("damaged.json");
+        assert!(aside.join("inside").is_dir());
+        assert!(Library::open(&path).is_liked(&TrackId::new("test", "a")));
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]

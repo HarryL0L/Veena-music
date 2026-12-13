@@ -118,7 +118,16 @@ impl AudioCache {
     /// A stream that plays the song from the cache, if it is there.
     pub fn lookup(&self, track: &Track) -> Option<Stream> {
         let mut entries = self.lock();
-        let entry = entries.get_mut(&key(track))?;
+        let k = key(track);
+        let entry = entries.get_mut(&k)?;
+        if !self.dir.join(&entry.file).is_file() {
+            // The file went away (Android clears app caches when space is
+            // low): forget the song so it streams again.
+            log::info!("kept copy of {} is gone", track.title);
+            entries.remove(&k);
+            self.save(&entries);
+            return None;
+        }
         entry.last_used = now();
         let stream = Stream {
             location: StreamLocation::Cached(self.dir.join(&entry.file)),
@@ -153,8 +162,12 @@ impl AudioCache {
         if !self.enabled() || self.limit() == 0 || self.contains(track) {
             return None;
         }
+        // Each writer gets its own file: the same song may be streaming
+        // twice for a moment (played again before the last download let go).
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         let seed = seed(&key(track));
-        let tmp = self.dir.join(format!("{seed:016x}.part"));
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let tmp = self.dir.join(format!("{seed:016x}-{n}.part"));
         let file = File::create(&tmp).ok()?;
         Some(CacheWriter {
             cache: self.clone(),
@@ -469,6 +482,51 @@ mod tests {
                 .count(),
             0
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn forgets_songs_whose_file_is_gone() {
+        let dir = temp_dir("gone");
+        let cache = AudioCache::open(&dir, 1 << 20);
+        keep(&cache, "a", &[7; 3000]);
+        let StreamLocation::Cached(path) = cache.lookup(&track("a")).unwrap().location else {
+            panic!()
+        };
+        fs::remove_file(path).unwrap();
+        assert!(cache.lookup(&track("a")).is_none());
+        assert!(!cache.contains(&track("a")));
+        // It can be kept again.
+        keep(&cache, "a", &[7; 3000]);
+        assert!(cache.lookup(&track("a")).is_some());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A song streaming again while its last download is still letting go:
+    /// the old writer must not touch the new one's file.
+    #[test]
+    fn two_writers_for_one_song_do_not_clash() {
+        let dir = temp_dir("twice");
+        let cache = AudioCache::open(&dir, 1 << 20);
+        let data: Vec<u8> = (0..3000u32).map(|i| (i % 249) as u8).collect();
+        let mut old = cache.writer(&track("a"), None).unwrap();
+        old.write_at(0, &data[..1000]);
+        let mut new = cache.writer(&track("a"), None).unwrap();
+        new.write_at(0, &data[..1000]);
+        old.write_at(1000, &[0xEE; 500]);
+        drop(old);
+        new.write_at(1000, &data[1000..]);
+        new.finish(Some(data.len() as u64));
+
+        let StreamLocation::Cached(path) = cache.lookup(&track("a")).unwrap().location else {
+            panic!()
+        };
+        let mut back = Vec::new();
+        CachedReader::open(&path)
+            .unwrap()
+            .read_to_end(&mut back)
+            .unwrap();
+        assert_eq!(back, data);
         fs::remove_dir_all(dir).unwrap();
     }
 

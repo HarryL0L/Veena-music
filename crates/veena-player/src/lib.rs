@@ -123,27 +123,7 @@ impl Player {
             let _ = audio_tx.send(Message::Audio(event));
         })?;
 
-        let actor = Actor {
-            registry,
-            cache,
-            queue: Queue::new(),
-            engine,
-            events: events.clone(),
-            loopback: messages.clone(),
-            generation: 0,
-            resolving: false,
-            awaiting_audio: false,
-            autoplay: true,
-            pause_at_end: false,
-            load_started: Instant::now(),
-            resume_at: None,
-            seek_on_ready: None,
-            failures: 0,
-            state: PlaybackState::Stopped,
-            position: Duration::ZERO,
-            duration: None,
-            volume: 1.0,
-        };
+        let actor = Actor::new(registry, cache, engine, events.clone(), messages.clone());
         tokio::spawn(actor.run(inbox));
         Ok(Self { messages, events })
     }
@@ -277,6 +257,19 @@ impl Drop for Player {
     }
 }
 
+/// Which audio engine events belong to the current track.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AudioGate {
+    /// Events still coming from the previous track (or from before a stop).
+    Stale,
+    /// The current track was handed to the engine; its events start with
+    /// the engine's `Loading` (the engine is always stopped before a load,
+    /// so it reports that change every time).
+    Expect,
+    /// Events are about the current track.
+    Live,
+}
+
 /// Owns all player state; runs as a single task so no locking is needed.
 struct Actor {
     cache: Option<Arc<AudioCache>>,
@@ -291,6 +284,8 @@ struct Actor {
     resolving: bool,
     /// Waiting for the audio engine to open the stream.
     awaiting_audio: bool,
+    /// Whether engine events are about the current track.
+    audio: AudioGate,
     /// Whether the track being loaded should start playing.
     autoplay: bool,
     /// Pause when the current track ends.
@@ -310,6 +305,37 @@ struct Actor {
 }
 
 impl Actor {
+    fn new(
+        registry: SourceRegistry,
+        cache: Option<Arc<AudioCache>>,
+        engine: AudioEngine,
+        events: broadcast::Sender<PlayerEvent>,
+        loopback: mpsc::UnboundedSender<Message>,
+    ) -> Self {
+        Self {
+            registry,
+            cache,
+            queue: Queue::new(),
+            engine,
+            events,
+            loopback,
+            generation: 0,
+            resolving: false,
+            awaiting_audio: false,
+            audio: AudioGate::Stale,
+            autoplay: true,
+            pause_at_end: false,
+            load_started: Instant::now(),
+            resume_at: None,
+            seek_on_ready: None,
+            failures: 0,
+            state: PlaybackState::Stopped,
+            position: Duration::ZERO,
+            duration: None,
+            volume: 1.0,
+        }
+    }
+
     async fn run(mut self, mut inbox: mpsc::UnboundedReceiver<Message>) {
         while let Some(message) = inbox.recv().await {
             if matches!(message, Message::Shutdown) {
@@ -336,21 +362,35 @@ impl Actor {
             }
             Message::PlayNext(track) => {
                 self.queue.insert_next(track);
+                self.follow_current();
                 self.emit(PlayerEvent::QueueChanged);
             }
             Message::Move(from, to) => {
                 self.queue.move_track(from, to);
+                self.follow_current();
                 self.emit(PlayerEvent::QueueChanged);
             }
             Message::Remove(index) => {
                 let was_current = self.queue.current_index() == Some(index);
                 if self.queue.remove(index).is_some() {
                     self.emit(PlayerEvent::QueueChanged);
-                    if was_current {
-                        if self.queue.current().is_some() {
-                            self.start_current();
-                        } else {
-                            self.halt();
+                    if !was_current {
+                        self.follow_current();
+                    } else if self.queue.current().is_none() {
+                        self.halt();
+                    } else {
+                        // The next track takes its place, in the same state.
+                        match self.state {
+                            PlaybackState::Stopped => self.select_current(),
+                            PlaybackState::Paused => {
+                                self.autoplay = false;
+                                self.start_current();
+                            }
+                            PlaybackState::Playing => {
+                                self.autoplay = true;
+                                self.start_current();
+                            }
+                            PlaybackState::Loading => self.start_current(),
                         }
                     }
                 }
@@ -368,7 +408,11 @@ impl Actor {
             }
             Message::TogglePause => match self.state {
                 PlaybackState::Playing => self.engine.pause(),
-                PlaybackState::Paused => self.engine.play(),
+                PlaybackState::Paused => {
+                    // Later tracks play on too (after the sleep timer).
+                    self.autoplay = true;
+                    self.engine.play();
+                }
                 PlaybackState::Loading => self.set_autoplay(!self.autoplay),
                 PlaybackState::Stopped => {
                     self.autoplay = true;
@@ -381,7 +425,10 @@ impl Actor {
             },
             Message::Play => match self.state {
                 PlaybackState::Playing => {}
-                PlaybackState::Paused => self.engine.play(),
+                PlaybackState::Paused => {
+                    self.autoplay = true;
+                    self.engine.play();
+                }
                 PlaybackState::Loading => self.set_autoplay(true),
                 PlaybackState::Stopped => {
                     self.autoplay = true;
@@ -402,19 +449,14 @@ impl Actor {
                 log::info!(target: "veena_player", "next");
                 self.advance(true)
             }
-            // A restored track that has not loaded yet: move where it resumes.
-            Message::Previous if self.restored_waiting() && self.position > RESTART_THRESHOLD => {
-                self.set_resume(Duration::ZERO)
-            }
-            Message::Seek(position) if self.restored_waiting() => self.set_resume(position),
             Message::Previous => {
                 if self.position > RESTART_THRESHOLD && !self.resolving {
-                    self.engine.seek(Duration::ZERO);
+                    self.seek(Duration::ZERO);
                 } else if self.queue.previous().is_some() {
                     self.start_current();
                 }
             }
-            Message::Seek(position) => self.engine.seek(position),
+            Message::Seek(position) => self.seek(position),
             Message::SeekBy(delta_ms) => {
                 let target = if delta_ms >= 0 {
                     self.position + Duration::from_millis(delta_ms as u64)
@@ -422,7 +464,7 @@ impl Actor {
                     self.position
                         .saturating_sub(Duration::from_millis(delta_ms.unsigned_abs()))
                 };
-                self.engine.seek(target);
+                self.seek(target);
             }
             Message::SetVolume(volume) => {
                 self.volume = volume.clamp(0.0, 1.0);
@@ -493,6 +535,7 @@ impl Actor {
                     Ok(stream) => {
                         log::info!(target: "veena_player", "audio found in {took} ms: {}", describe(&stream));
                         self.awaiting_audio = true;
+                        self.audio = AudioGate::Expect;
                         // Keep network songs for offline listening.
                         let writer = match (&self.cache, &stream.location, self.queue.current()) {
                             (Some(cache), StreamLocation::Http { .. }, Some(track)) => {
@@ -528,8 +571,15 @@ impl Actor {
     }
 
     fn on_audio(&mut self, event: AudioEvent) {
-        if self.resolving {
-            return; // leftovers from the previous track
+        match self.audio {
+            AudioGate::Live => {}
+            AudioGate::Expect if event == AudioEvent::StateChanged(PlaybackState::Loading) => {
+                self.audio = AudioGate::Live;
+                return;
+            }
+            // Leftovers from the previous track, such as its end arriving
+            // just after the next one was picked.
+            _ => return,
         }
         match event {
             AudioEvent::StateChanged(state @ (PlaybackState::Playing | PlaybackState::Paused)) => {
@@ -594,6 +644,45 @@ impl Actor {
         }
     }
 
+    /// Jump within the current track. Before it can play, remember where.
+    fn seek(&mut self, at: Duration) {
+        if self.restored_waiting() {
+            // A restored track that has not loaded yet: move where it resumes.
+            self.set_resume(at);
+        } else if self.state == PlaybackState::Loading {
+            // The engine has nothing to seek in yet.
+            self.seek_on_ready = Some(at);
+            self.position = at;
+            self.emit(PlayerEvent::Position {
+                position: at,
+                duration: self.duration,
+            });
+        } else {
+            self.engine.seek(at);
+        }
+    }
+
+    /// The queue changed around the current track: a restored track keeps
+    /// its resume position at its new index.
+    fn follow_current(&mut self) {
+        if let Some((_, at)) = self.resume_at {
+            self.resume_at = self.queue.current_index().map(|index| (index, at));
+        }
+    }
+
+    /// Show the queue's current track without loading it (while stopped).
+    fn select_current(&mut self) {
+        let (Some(index), Some(track)) =
+            (self.queue.current_index(), self.queue.current().cloned())
+        else {
+            return;
+        };
+        self.resume_at = None;
+        self.position = Duration::ZERO;
+        self.duration = track.duration;
+        self.emit(PlayerEvent::TrackChanged { index, track });
+    }
+
     /// A restored track is current but has not been loaded yet.
     fn restored_waiting(&self) -> bool {
         self.state == PlaybackState::Stopped && self.resume_at.is_some()
@@ -629,6 +718,7 @@ impl Actor {
         self.generation += 1;
         self.resolving = true;
         self.awaiting_audio = false;
+        self.audio = AudioGate::Stale;
         self.position = Duration::ZERO;
         self.duration = track.duration;
         self.load_started = Instant::now();
@@ -725,6 +815,7 @@ impl Actor {
         self.generation += 1;
         self.resolving = false;
         self.awaiting_audio = false;
+        self.audio = AudioGate::Stale;
         self.position = Duration::ZERO;
         self.engine.stop();
         self.set_state(PlaybackState::Stopped);
@@ -763,5 +854,116 @@ fn describe(stream: &Stream) -> String {
         (Some(mime), Some(rate)) => format!("{what} ({mime}, {} kbit/s)", rate / 1000),
         (Some(mime), None) => format!("{what} ({mime})"),
         _ => what,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use veena_core::TrackId;
+
+    fn track(id: &str) -> Track {
+        Track::new(TrackId::new("test", id), id)
+    }
+
+    /// An actor driven by hand, with a real engine (which starts without a
+    /// sound device). Background tasks are spawned but never run.
+    fn with_actor(test: impl FnOnce(&mut Actor)) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let _guard = runtime.enter();
+        let (loopback, _inbox) = mpsc::unbounded_channel();
+        let (events, _) = broadcast::channel(256);
+        let engine = AudioEngine::new(|_| {}).unwrap();
+        let mut actor = Actor::new(SourceRegistry::new(), None, engine, events, loopback);
+        test(&mut actor);
+    }
+
+    fn restore(actor: &mut Actor, current: usize, at: u64) {
+        actor.handle(Message::Restore {
+            tracks: ["a", "b", "c", "d"].map(track).to_vec(),
+            current: Some(current),
+            position: Duration::from_secs(at),
+            duration: None,
+            repeat: Repeat::Off,
+            shuffle: false,
+        });
+    }
+
+    #[test]
+    fn removing_the_current_track_while_stopped_does_not_play() {
+        with_actor(|actor| {
+            restore(actor, 1, 30);
+            actor.handle(Message::Remove(1));
+            assert_eq!(actor.state, PlaybackState::Stopped);
+            assert_eq!(actor.queue.current().map(|t| t.title.as_str()), Some("c"));
+            // The resume position belonged to the removed track.
+            assert_eq!(actor.resume_at, None);
+            assert_eq!(actor.position, Duration::ZERO);
+        });
+    }
+
+    #[test]
+    fn removing_the_current_track_while_paused_loads_the_next_paused() {
+        with_actor(|actor| {
+            restore(actor, 1, 0);
+            actor.state = PlaybackState::Paused;
+            actor.handle(Message::Remove(1));
+            assert_eq!(actor.state, PlaybackState::Loading);
+            assert!(!actor.autoplay);
+        });
+    }
+
+    #[test]
+    fn restored_position_follows_the_track_through_queue_edits() {
+        with_actor(|actor| {
+            restore(actor, 2, 30);
+            actor.handle(Message::Remove(0)); // "c" is now at 1
+            actor.handle(Message::Move(1, 3)); // and now at 2
+            actor.handle(Message::PlayNext(track("e")));
+            actor.handle(Message::Play);
+            assert_eq!(actor.queue.current().map(|t| t.title.as_str()), Some("c"));
+            assert_eq!(actor.seek_on_ready, Some(Duration::from_secs(30)));
+        });
+    }
+
+    #[test]
+    fn seeks_before_the_track_can_play_are_kept() {
+        with_actor(|actor| {
+            restore(actor, 0, 30);
+            actor.handle(Message::SeekBy(-10_000));
+            assert_eq!(actor.resume_at, Some((0, Duration::from_secs(20))));
+            actor.handle(Message::Play);
+            assert_eq!(actor.state, PlaybackState::Loading);
+            actor.handle(Message::Seek(Duration::from_secs(50)));
+            actor.handle(Message::SeekBy(5_000));
+            assert_eq!(actor.seek_on_ready, Some(Duration::from_secs(55)));
+        });
+    }
+
+    #[test]
+    fn events_from_the_previous_track_are_ignored() {
+        with_actor(|actor| {
+            actor.handle(Message::Enqueue(["a", "b"].map(track).to_vec()));
+            actor.handle(Message::PlayAt(0));
+            actor.handle(Message::Resolved {
+                generation: actor.generation,
+                result: Ok(Stream::file("/nonexistent/a.mp3")),
+            });
+            // The previous song ending, reported before the engine took the
+            // new one, must not skip it.
+            actor.handle(Message::Audio(AudioEvent::TrackEnded));
+            assert_eq!(actor.queue.current_index(), Some(0));
+            assert_eq!(actor.state, PlaybackState::Loading);
+            actor.handle(Message::Audio(AudioEvent::StateChanged(
+                PlaybackState::Loading,
+            )));
+            actor.handle(Message::Audio(AudioEvent::StateChanged(
+                PlaybackState::Playing,
+            )));
+            assert_eq!(actor.state, PlaybackState::Playing);
+        });
     }
 }

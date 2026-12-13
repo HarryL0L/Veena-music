@@ -51,8 +51,6 @@ enum Command {
     /// The current stream, opened again after the output was replaced.
     Reopened {
         generation: u64,
-        position: Duration,
-        playing: bool,
         result: Result<Decoder<Input>, AudioError>,
     },
     Play,
@@ -214,6 +212,12 @@ fn open_platform_output(
         .map_err(|e| AudioError::Output(e.to_string()))
 }
 
+/// Where to carry on once the stream is open on a new output.
+struct Reopening {
+    position: Duration,
+    playing: bool,
+}
+
 /// State owned by the audio thread.
 struct Worker {
     /// None until an output could be opened.
@@ -230,6 +234,10 @@ struct Worker {
     /// Whether the stream being opened should play once it is ready; play
     /// and pause while it opens change this.
     play_when_loaded: bool,
+    /// Set while the stream is opened again on a new output: where to carry
+    /// on and whether to play. Play, pause and seek in the meantime change
+    /// it, or they would be lost.
+    reopening: Option<Reopening>,
     state: PlaybackState,
     duration: Option<Duration>,
     volume: f32,
@@ -252,6 +260,7 @@ impl Worker {
             sink: None,
             generation: 0,
             play_when_loaded: true,
+            reopening: None,
             state: PlaybackState::Stopped,
             duration: None,
             volume: 1.0,
@@ -336,15 +345,13 @@ impl Worker {
                     }
                 }
             }
-            Command::Reopened {
-                generation,
-                position,
-                playing,
-                result,
-            } => {
+            Command::Reopened { generation, result } => {
                 if generation != self.generation {
                     return;
                 }
+                let Some(Reopening { position, playing }) = self.reopening.take() else {
+                    return;
+                };
                 match result {
                     Ok(decoder) => {
                         let Some(mixer) = self.mixer() else { return };
@@ -371,6 +378,9 @@ impl Worker {
                 if let Some(sink) = &self.sink {
                     sink.play();
                     self.set_state(PlaybackState::Playing);
+                } else if let Some(reopening) = &mut self.reopening {
+                    reopening.playing = true;
+                    self.set_state(PlaybackState::Playing);
                 } else if self.state == PlaybackState::Loading {
                     self.play_when_loaded = true;
                 }
@@ -378,6 +388,10 @@ impl Worker {
             Command::Pause => {
                 if let Some(sink) = &self.sink {
                     sink.pause();
+                    self.set_state(PlaybackState::Paused);
+                } else if let Some(reopening) = &mut self.reopening {
+                    // Headphones unplugged: the pause that follows must hold.
+                    reopening.playing = false;
                     self.set_state(PlaybackState::Paused);
                 } else if self.state == PlaybackState::Loading {
                     // Still opening: start paused when it is ready.
@@ -395,6 +409,8 @@ impl Worker {
                         self.emit(AudioEvent::Error(format!("seek failed: {e}")));
                     }
                     self.emit_position();
+                } else if let Some(reopening) = &mut self.reopening {
+                    reopening.position = position;
                 }
             }
             Command::SetVolume(volume) => {
@@ -439,19 +455,16 @@ impl Worker {
         let (Some(old), Some(stream)) = (old, self.current.clone()) else {
             return;
         };
-        let position = old.get_pos();
-        let playing = !old.is_paused();
+        self.reopening = Some(Reopening {
+            position: old.get_pos(),
+            playing: !old.is_paused(),
+        });
         old.stop();
         let generation = self.generation;
         let loopback = self.loopback.clone();
         thread::spawn(move || {
             let result = decode::open(&stream, None);
-            let _ = loopback.send(Command::Reopened {
-                generation,
-                position,
-                playing,
-                result,
-            });
+            let _ = loopback.send(Command::Reopened { generation, result });
         });
     }
 
@@ -475,6 +488,7 @@ impl Worker {
     /// Drop the current track and cancel any pending load.
     fn clear(&mut self) {
         self.current = None;
+        self.reopening = None;
         self.generation += 1;
         self.duration = None;
         if let Some(sink) = self.sink.take() {
@@ -526,6 +540,43 @@ mod tests {
         out.extend((samples * 2).to_le_bytes());
         out.extend(vec![0u8; samples as usize * 2]);
         std::fs::write(path, out).unwrap();
+    }
+
+    /// Play, pause and seek while the stream is being opened again on a new
+    /// output (headphones unplugged) must apply once it is open.
+    #[test]
+    fn controls_while_reopening_are_kept() {
+        let (tx, rx) = mpsc::channel();
+        let (loopback, _commands) = mpsc::channel();
+        let mut worker = Worker::new(
+            None,
+            Arc::new(AtomicBool::new(false)),
+            loopback,
+            Box::new(move |e| {
+                let _ = tx.send(e);
+            }),
+        );
+        worker.state = PlaybackState::Playing;
+        worker.reopening = Some(Reopening {
+            position: Duration::from_secs(5),
+            playing: true,
+        });
+        worker.handle(Command::Pause);
+        worker.handle(Command::Seek(Duration::from_secs(42)));
+        let reopening = worker.reopening.as_ref().unwrap();
+        assert!(!reopening.playing);
+        assert_eq!(reopening.position, Duration::from_secs(42));
+        assert_eq!(worker.state, PlaybackState::Paused);
+        assert_eq!(
+            rx.try_recv(),
+            Ok(AudioEvent::StateChanged(PlaybackState::Paused))
+        );
+        worker.handle(Command::Play);
+        assert!(worker.reopening.as_ref().unwrap().playing);
+        assert_eq!(worker.state, PlaybackState::Playing);
+        // A new song replaces the reopening one.
+        worker.handle(Command::Stop);
+        assert!(worker.reopening.is_none());
     }
 
     /// Pausing while a stream is still opening must hold once it opens; the
