@@ -62,7 +62,8 @@ on every change. To report an issue, see [SECURITY.md](SECURITY.md).
 ## How it's made
 
 Veena is developed with AI. The code is written with Claude; I design it,
-test it on real phones and computers, and decide what ships.
+test it on real phones and computers, and decide what ships. If you'd rather
+not use software made this way, that's completely fair; feel free to skip it.
 
 <br>
 
