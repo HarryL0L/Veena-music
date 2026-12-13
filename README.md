@@ -59,6 +59,11 @@ none to your files. Every plugin update is signed, verified before use and
 rolled back if it fails. Dependencies are checked for known vulnerabilities
 on every change. To report an issue, see [SECURITY.md](SECURITY.md).
 
+## How it's made
+
+Veena is developed with AI. The code is written with Claude; I design it,
+test it on real phones and computers, and decide what ships.
+
 <br>
 
 <details>
