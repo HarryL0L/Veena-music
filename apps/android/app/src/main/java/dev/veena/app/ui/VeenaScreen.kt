@@ -109,7 +109,7 @@ fun VeenaScreen(viewModel: PlayerViewModel) {
     // The listener's own music, once they have allowed it.
     val context = LocalContext.current
     LaunchedEffect(Unit) {
-        if (canReadMusic(context)) viewModel.library.scanFiles(context.contentResolver)
+        if (canReadMusic(context)) viewModel.library.scanFilesAtStart(context.contentResolver)
     }
     // Pages opened from another page (an album from its artist), for Back.
     var previous by remember { mutableStateOf<List<SongList>>(emptyList()) }
@@ -132,8 +132,10 @@ fun VeenaScreen(viewModel: PlayerViewModel) {
     LaunchedEffect(arrival?.id) {
         val now = arrival ?: return@LaunchedEffect
         if (player.current == null) {
-            arrival = null
+            // Clear it only after: changing it restarts this effect, which
+            // would take the message away at once.
             snackbars.showSnackbar(now.sentence())
+            arrival = null
         } else {
             delay(ARRIVAL_SHOWN_MS)
             arrival = null

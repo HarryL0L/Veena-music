@@ -12,10 +12,14 @@
     <!-- To install new versions of Veena the listener chose to download. -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
+    <!-- requestLegacyExternalStorage: on Android 10 the core reads music
+         files by path, which needs the old storage rules there. Android 11
+         and later ignore it and allow reading media by path again. -->
     <application
         android:name=".VeenaApp"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
+        android:requestLegacyExternalStorage="true"
         android:supportsRtl="true"
         android:theme="@style/Theme.Veena">
         <activity

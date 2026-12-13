@@ -2,9 +2,13 @@ package dev.veena.app
 
 import android.content.Context
 import java.util.TimeZone
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import uniffi.veena_ffi.Veena
 
 enum class ThemeMode(val label: String) {
@@ -71,11 +75,15 @@ class Settings(context: Context, private val veena: Veena) {
     )
     val state: StateFlow<SettingsState> = _state.asStateFlow()
 
+    /** Applies the cache size limit, one change at a time, off the main thread. */
+    private val background = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+
     init {
         apply(_state.value)
     }
 
-    fun update(change: (SettingsState) -> SettingsState) {
+    /** Change the settings; [applied] runs (in the background) once the core has them all. */
+    fun update(change: (SettingsState) -> SettingsState, applied: () -> Unit = {}) {
         val next = change(_state.value)
         _state.value = next
         prefs.edit()
@@ -90,14 +98,18 @@ class Settings(context: Context, private val veena: Veena) {
             .putBoolean("specialDays", next.specialDays)
             .putBoolean("autoplay", next.autoplay)
             .apply()
-        apply(next)
+        apply(next, applied)
     }
 
-    private fun apply(s: SettingsState) {
+    private fun apply(s: SettingsState, applied: () -> Unit = {}) {
         veena.setCacheEnabled(s.cacheEnabled)
-        veena.setCacheLimitMb(s.cacheLimitMb.toUInt())
         veena.setOffline(s.offline)
         veena.setAutoplay(s.autoplay)
+        // A smaller limit deletes the oldest kept songs, so not on the main thread.
+        background.launch {
+            veena.setCacheLimitMb(s.cacheLimitMb.toUInt())
+            applied()
+        }
     }
 
     companion object {

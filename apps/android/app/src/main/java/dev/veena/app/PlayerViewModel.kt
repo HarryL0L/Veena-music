@@ -25,8 +25,13 @@ import uniffi.veena_ffi.RepeatMode
 import uniffi.veena_ffi.SearchSuggestion
 import uniffi.veena_ffi.appLog
 
-/** A short message for the snackbar; errors offer a way to the logs. */
-data class UiMessage(val text: String, val error: Boolean = false)
+/**
+ * A short message for the snackbar; errors offer a way to the logs. Each
+ * has its own [id], so the same words twice in a row still show twice.
+ */
+data class UiMessage(val text: String, val error: Boolean = false, val id: Long = nextMessageId.incrementAndGet())
+
+private val nextMessageId = java.util.concurrent.atomic.AtomicLong()
 
 /** Lyrics for the current song, as the player screen shows them. */
 sealed interface LyricsUi {
@@ -66,8 +71,8 @@ class PlayerViewModel(private val hub: PlayerHub, val library: LibraryHub, priva
     val settings: StateFlow<SettingsState> = settingsStore.state
 
     fun updateSettings(change: (SettingsState) -> SettingsState) {
-        settingsStore.update(change)
-        library.refreshCache()
+        // Refresh the kept songs once a new size limit has dropped any.
+        settingsStore.update(change, applied = library::refreshCache)
     }
 
     /** Installed bricks, for the settings page. */
@@ -83,7 +88,8 @@ class PlayerViewModel(private val hub: PlayerHub, val library: LibraryHub, priva
     private val _search = MutableStateFlow(SearchUiState())
     val search: StateFlow<SearchUiState> = _search.asStateFlow()
 
-    private val _searchHistory = MutableStateFlow(hub.veena.searchHistory())
+    // Read in the background (see init): the library may be busy saving.
+    private val _searchHistory = MutableStateFlow<List<String>>(emptyList())
     /** Past searches, newest first. */
     val searchHistory: StateFlow<List<String>> = _searchHistory.asStateFlow()
 
@@ -104,7 +110,7 @@ class PlayerViewModel(private val hub: PlayerHub, val library: LibraryHub, priva
     }
 
     private fun refreshSearchHistory() {
-        _searchHistory.value = hub.veena.searchHistory()
+        viewModelScope.launch { _searchHistory.value = withContext(Dispatchers.IO) { hub.veena.searchHistory() } }
     }
 
     val player: StateFlow<PlayerState> = hub.state
@@ -118,6 +124,7 @@ class PlayerViewModel(private val hub: PlayerHub, val library: LibraryHub, priva
     val lyrics: StateFlow<LyricsUi> = _lyrics.asStateFlow()
 
     init {
+        refreshSearchHistory()
         viewModelScope.launch {
             hub.state
                 .map { s -> s.current?.let { s.queue.getOrNull(it.toInt()) } }
@@ -172,8 +179,12 @@ class PlayerViewModel(private val hub: PlayerHub, val library: LibraryHub, priva
             }
             _search.update { it.copy(results = found, searching = false, section = Section.MUSIC) }
             if (found.isEmpty()) _messages.value = UiMessage("No saved songs match \"$query\"")
-            hub.veena.rememberSearch(query)
-            refreshSearchHistory()
+            viewModelScope.launch {
+                _searchHistory.value = withContext(Dispatchers.IO) {
+                    hub.veena.rememberSearch(query)
+                    hub.veena.searchHistory()
+                }
+            }
             return
         }
         _search.update { it.copy(searching = true) }

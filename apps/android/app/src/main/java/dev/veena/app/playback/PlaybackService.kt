@@ -181,6 +181,8 @@ class PlaybackService : MediaSessionService() {
             PlayState.PLAYING, PlayState.LOADING -> {
                 if (!hasFocus) {
                     hasFocus = audio.requestAudioFocus(focusRequest) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+                    // Granted here comes without a GAIN call, so undo a duck now.
+                    if (hasFocus) unduck()
                 }
                 setNoisyReceiver(true)
             }
@@ -199,6 +201,7 @@ class PlaybackService : MediaSessionService() {
             AudioManager.AUDIOFOCUS_LOSS -> {
                 hasFocus = false
                 pausedByFocusLoss = false
+                unduck()
                 hub.send { pause() }
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
@@ -216,15 +219,20 @@ class PlaybackService : MediaSessionService() {
             }
             AudioManager.AUDIOFOCUS_GAIN -> {
                 hasFocus = true
-                if (ducked) {
-                    ducked = false
-                    hub.send { setVolume(volumeBeforeDuck) }
-                }
+                unduck()
                 if (pausedByFocusLoss) {
                     pausedByFocusLoss = false
                     hub.send { playCurrent() }
                 }
             }
+        }
+    }
+
+    /** Put the volume back after ducking for another app. */
+    private fun unduck() {
+        if (ducked) {
+            ducked = false
+            hub.send { setVolume(volumeBeforeDuck) }
         }
     }
 

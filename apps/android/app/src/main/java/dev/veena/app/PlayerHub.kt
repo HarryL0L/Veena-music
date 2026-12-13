@@ -32,6 +32,13 @@ class PlayerHub(val veena: Veena) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    /**
+     * Commands run one at a time, in the order they were sent: "play this
+     * list" then "add to queue" must not swap (play clears the queue, and
+     * waits for the bricks to load just after the app opens).
+     */
+    private val commands = Dispatchers.IO.limitedParallelism(1)
+
     init {
         veena.setListener(object : PlayerListener {
             override fun onState(state: PlayerState) {
@@ -61,15 +68,15 @@ class PlayerHub(val veena: Veena) {
             _sleep.value = SleepTimer(endsAt = endsAt)
             sleepJob = scope.launch {
                 delay(minutes * 60_000L)
-                veena.pause()
+                send { pause() }
                 _sleep.value = null
             }
         } else {
             // The player itself pauses when the song ends (also with
             // repeat-one); the next song waits, loaded and paused.
             _sleep.value = SleepTimer(endsAt = null)
+            send { setPauseAtEnd(true) }
             sleepJob = scope.launch {
-                veena.setPauseAtEnd(true)
                 state.first { it.pauseAtEnd }
                 state.first { !it.pauseAtEnd }
                 _sleep.value = null
@@ -85,7 +92,7 @@ class PlayerHub(val veena: Veena) {
 
     /** Run a player command off the main thread. */
     fun send(command: Veena.() -> Unit) {
-        scope.launch { veena.command() }
+        scope.launch(commands) { veena.command() }
     }
 }
 

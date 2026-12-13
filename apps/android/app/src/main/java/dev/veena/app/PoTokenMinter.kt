@@ -2,6 +2,7 @@ package dev.veena.app
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Base64
@@ -142,7 +143,10 @@ class PoTokenMinter(private val context: Context) : TokenMinter {
 
         fun close() {
             pending.values.forEach { it.cancel() }
-            webView.post { destroy() }
+            // Not webView.post: the web view is never shown, and a view that
+            // isn't on screen holds posted work until it is, so it would
+            // never be destroyed.
+            Handler(Looper.getMainLooper()).post { destroy() }
         }
 
         /** Main thread. */
@@ -197,7 +201,13 @@ class PoTokenMinter(private val context: Context) : TokenMinter {
                     "utf-8",
                     null,
                 )
-                loaded.await()
+                try {
+                    loaded.await()
+                } catch (e: Throwable) {
+                    // Timed out or failed while loading: don't leave the web view behind.
+                    session.close()
+                    throw e
+                }
                 return session
             }
         }

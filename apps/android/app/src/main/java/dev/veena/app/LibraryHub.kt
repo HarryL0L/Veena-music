@@ -4,6 +4,7 @@ import android.content.ContentResolver
 import android.os.Build
 import android.provider.MediaStore
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
@@ -57,12 +58,25 @@ class LibraryHub(private val veena: Veena, player: PlayerHub) {
     /** A year of listening summed up. */
     suspend fun wrapped(year: Int): WrappedInfo = withContext(Dispatchers.IO) { veena.wrapped(year) }
 
+    private var scanJob: Job? = null
+    private var scannedAtStart = false
+
+    /** Scan once when the app opens, not again each time the screen is rebuilt (turning the phone). Main thread. */
+    fun scanFilesAtStart(resolver: ContentResolver) {
+        if (scannedAtStart) return
+        scannedAtStart = true
+        scanFiles(resolver)
+    }
+
     /**
      * Find the phone's music through Android's media library and let the
      * core read the files' tags and covers. Needs permission to read audio.
+     * Main thread.
      */
     fun scanFiles(resolver: ContentResolver) {
-        scope.launch {
+        // One scan at a time; the one running already finds everything.
+        if (scanJob?.isActive == true) return
+        scanJob = scope.launch {
             _scanning.value = true
             try {
                 val paths = mutableListOf<String>()
