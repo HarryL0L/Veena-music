@@ -13,7 +13,7 @@ use serde_json::Value;
 use tokio::sync::oneshot;
 
 use crate::host::{self, HOST, HostState};
-use crate::{Options, PluginError, PluginMeta};
+use crate::{Options, PluginError, PluginMeta, convert};
 
 /// Stack for plugin threads. The JavaScript engine uses the native stack
 /// for each nested call, and running out aborts the whole app, so this must
@@ -97,8 +97,7 @@ impl Runtime {
         let meta = exports
             .get(js_string!("meta"), &mut context)
             .map_err(|e| PluginError::InvalidMeta(e.to_string()))?;
-        let meta = meta
-            .to_json(&mut context)
+        let meta = convert::to_json(&meta, &mut context)
             .map_err(|e| PluginError::InvalidMeta(e.to_string()))?
             .ok_or_else(|| PluginError::InvalidMeta("`meta` is not exported".into()))?;
         let meta: PluginMeta =
@@ -167,8 +166,7 @@ impl Runtime {
             result = settle(&promise, context).map_err(PluginError::Script)?;
         }
 
-        Ok(result
-            .to_json(context)
+        Ok(convert::to_json(&result, context)
             .map_err(|e| PluginError::InvalidResult(e.to_string()))?
             .unwrap_or(Value::Null))
     }

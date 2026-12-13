@@ -21,7 +21,7 @@
 export const meta = {
   id: "youtube-tv-audio",
   name: "YouTube audio (TV)",
-  version: "1.3.1",
+  version: "1.3.2",
   api: 1,
   kinds: ["youtube"],
   domains: ["youtube.com", "googlevideo.com"],
@@ -120,7 +120,16 @@ export async function resolve(track) {
   // Official music tracks need a proof-of-origin token past the first
   // megabyte. Look for an ordinary upload of the same song instead.
   if (veena.config.videoFallback !== false) {
-    for (const video of await similarVideos(track)) {
+    let videos = [];
+    try {
+      videos = await similarVideos(track);
+    } catch (e) {
+      // Keep the reasons the track itself failed; add this one.
+      const problem = `video search: ${e.message ?? e}`;
+      veena.log(problem);
+      problems.push(problem);
+    }
+    for (const video of videos) {
       veena.log(`trying ${video.id} "${video.title}" (${video.seconds} s) instead`);
       const streams = await streamsForVideo(video.id, problems);
       if (streams) {
@@ -830,7 +839,9 @@ async function homePage() {
   } catch (e) {
     veena.log(`could not read the YouTube home page: ${e}`);
   }
-  veena.cache.set("home", JSON.stringify(home), 6 * 3600);
+  // Without a visitor id (offline, or an unexpected page), try again soon
+  // rather than going on without one for hours.
+  veena.cache.set("home", JSON.stringify(home), home.visitor ? 6 * 3600 : 60);
   return home;
 }
 

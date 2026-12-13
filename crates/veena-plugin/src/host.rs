@@ -46,6 +46,35 @@ const PRELUDE: &str = r#"
     warn: (...args) => write("warn", format(args)),
     error: (...args) => write("error", format(args)),
   });
+  // Boa's native JSON.stringify recurses without counting toward the
+  // recursion limit, so a deeply nested value would overflow the thread's
+  // stack and abort the app. A replacer tracks each value's depth (holders
+  // are passed as `this`) and stops at MAX_DEPTH in convert.rs.
+  const nativeStringify = JSON.stringify;
+  JSON.stringify = function stringify(value, replacer, space) {
+    const user = typeof replacer === "function" ? replacer : null;
+    // An array replacer lists the keys to write, in order.
+    const keys = Array.isArray(replacer)
+      ? [...new Set(replacer
+        .filter((k) => typeof k === "string" || typeof k === "number" || k instanceof String || k instanceof Number)
+        .map(String))]
+      : null;
+    const depths = new Map();
+    return nativeStringify(value, function (key, v) {
+      if (user) v = user.call(this, key, v);
+      if (v !== null && typeof v === "object") {
+        if (keys && !Array.isArray(v)) {
+          const picked = {};
+          for (const k of keys) Object.defineProperty(picked, k, { value: v[k], enumerable: true, writable: true, configurable: true });
+          v = picked;
+        }
+        const depth = (depths.get(this) ?? 0) + 1;
+        if (depth > 1000) throw new RangeError("JSON.stringify: value is nested more than 1000 levels deep");
+        depths.set(v, depth);
+      }
+      return v;
+    }, space);
+  };
   Object.freeze(veena.http);
   Object.freeze(veena.cache);
   Object.freeze(veena);
@@ -234,7 +263,10 @@ fn cache_set(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<J
     let ttl = match args.get(2) {
         Some(v) if !v.is_undefined() && !v.is_null() => {
             let secs = v.to_number(context)?;
-            (secs.is_finite() && secs > 0.0).then(|| Duration::from_secs_f64(secs))
+            // Out of range (huge, negative, NaN) means no expiry.
+            (secs > 0.0)
+                .then(|| Duration::try_from_secs_f64(secs).ok())
+                .flatten()
         }
         _ => None,
     };
@@ -247,8 +279,10 @@ fn cache_set(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<J
                 h.cache.clear();
             }
         }
-        h.cache
-            .insert(key, (value, ttl.map(|t| Instant::now() + t)));
+        h.cache.insert(
+            key,
+            (value, ttl.and_then(|t| Instant::now().checked_add(t))),
+        );
     });
     Ok(JsValue::undefined())
 }
@@ -274,7 +308,10 @@ struct FetchOptions {
 /// already settled when returned, so plugins simply `await` it.
 fn fetch(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let url = arg_string(args, 0, context)?;
-    let options = match args.get(1).and_then(|v| v.to_json(context).transpose()) {
+    let options = match args
+        .get(1)
+        .and_then(|v| crate::convert::to_json(v, context).transpose())
+    {
         Some(json) => serde_json::from_value(json?).map_err(|e| {
             JsError::from(JsNativeError::typ().with_message(format!("invalid fetch options: {e}")))
         })?,

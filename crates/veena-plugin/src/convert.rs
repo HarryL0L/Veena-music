@@ -3,11 +3,107 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use boa_engine::property::PropertyKey;
+use boa_engine::value::JsVariant;
+use boa_engine::{Context, JsNativeError, JsObject, JsResult, JsValue, js_string};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use veena_core::{Stream, Track, TrackId};
 
 use crate::PluginError;
+
+/// Deepest nesting accepted in a value a plugin hands to the host. Boa's own
+/// `to_json` recurses on the native stack without a limit, so a deep enough
+/// value would overflow the plugin thread's stack and abort the whole app.
+pub const MAX_DEPTH: usize = 1000;
+
+/// Most values converted in one go, so a sparse `new Array(2 ** 32 - 1)` is
+/// refused instead of exhausting memory.
+const MAX_VALUES: usize = 1_000_000;
+
+/// Convert a JavaScript value to JSON like Boa's `JsValue::to_json`, but
+/// with limits on depth and size that turn runaway values into errors.
+pub fn to_json(value: &JsValue, context: &mut Context) -> JsResult<Option<Value>> {
+    let mut budget = MAX_VALUES;
+    to_json_inner(value, context, &mut Vec::new(), &mut budget)
+}
+
+fn to_json_inner(
+    value: &JsValue,
+    context: &mut Context,
+    path: &mut Vec<JsObject>,
+    budget: &mut usize,
+) -> JsResult<Option<Value>> {
+    *budget = budget.checked_sub(1).ok_or_else(|| {
+        JsNativeError::range().with_message(format!("value has more than {MAX_VALUES} parts"))
+    })?;
+    let JsVariant::Object(object) = value.variant() else {
+        // Primitives do not recurse.
+        return value.to_json(context);
+    };
+    if path.contains(&object) {
+        return Err(JsNativeError::typ()
+            .with_message("cyclic object value")
+            .into());
+    }
+    if path.len() >= MAX_DEPTH {
+        return Err(JsNativeError::range()
+            .with_message(format!("value is nested more than {MAX_DEPTH} levels deep"))
+            .into());
+    }
+    path.push(object.clone());
+    let result = object_to_json(&object, context, path, budget);
+    path.pop();
+    result.map(Some)
+}
+
+fn object_to_json(
+    object: &JsObject,
+    context: &mut Context,
+    path: &mut Vec<JsObject>,
+    budget: &mut usize,
+) -> JsResult<Value> {
+    // Own data properties only, as Boa's `to_json` reads them: accessors
+    // and holes become `null`.
+    let property = |key: &PropertyKey| {
+        object
+            .borrow()
+            .properties()
+            .get(key)
+            .and_then(|p| p.value().cloned())
+    };
+    if object.is_array() {
+        let len = object
+            .get(js_string!("length"), context)?
+            .to_length(context)?;
+        let mut items = Vec::new();
+        for index in 0..len {
+            let item = match property(&index.into()) {
+                Some(item) => to_json_inner(&item, context, path, budget)?,
+                None => to_json_inner(&JsValue::null(), context, path, budget)?,
+            };
+            items.push(item.unwrap_or(Value::Null));
+        }
+        return Ok(Value::Array(items));
+    }
+    let mut map = Map::new();
+    for key in object.own_property_keys(context)? {
+        let name = match &key {
+            PropertyKey::String(s) => s.to_std_string_escaped(),
+            PropertyKey::Index(i) => i.get().to_string(),
+            // JSON has no symbols; `JSON.stringify` skips them too.
+            PropertyKey::Symbol(_) => continue,
+        };
+        let value = match property(&key) {
+            Some(value) => to_json_inner(&value, context, path, budget)?,
+            None => Some(Value::Null),
+        };
+        if let Some(value) = value {
+            map.insert(name, value);
+        }
+    }
+    Ok(Value::Object(map))
+}
 
 /// A track as a plugin returns it.
 #[derive(Deserialize)]
@@ -61,10 +157,10 @@ pub fn tracks(default_kind: &str, value: Value) -> Result<Vec<Track>, PluginErro
             title: t.title,
             artist: t.artist.filter(|s| !s.is_empty()),
             album: t.album.filter(|s| !s.is_empty()),
+            // Negative, NaN or out-of-range durations count as unknown.
             duration: t
                 .duration_ms
-                .filter(|ms| ms.is_finite() && *ms >= 0.0)
-                .map(|ms| Duration::from_secs_f64(ms / 1000.0)),
+                .and_then(|ms| Duration::try_from_secs_f64(ms / 1000.0).ok()),
             artwork: t.artwork,
         })
         .collect())

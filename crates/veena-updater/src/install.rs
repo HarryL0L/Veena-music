@@ -134,8 +134,14 @@ impl Updater {
                     ));
                     state.plugins.insert(entry.id.clone(), installed);
                 }
-                Err(error) => {
+                Err(InstallError::Retry(error)) => {
+                    // A network or disk problem says nothing about the
+                    // brick: leave the state alone so the next check tries again.
                     log::warn!("could not install {} {}: {error}", entry.id, entry.version);
+                    report.failed.push((entry.id.clone(), error));
+                }
+                Err(InstallError::Reject(error)) => {
+                    log::warn!("rejected {} {}: {error}", entry.id, entry.version);
                     let record =
                         state
                             .plugins
@@ -161,36 +167,44 @@ impl Updater {
         &self,
         entry: &crate::ManifestEntry,
         current: Option<&InstalledPlugin>,
-    ) -> Result<InstalledPlugin, String> {
+    ) -> Result<InstalledPlugin, InstallError> {
+        let retry = |e: &dyn std::fmt::Display| InstallError::Retry(e.to_string());
         let url = join_url(&self.manifest_url, &entry.url);
         let bytes = blocking(move || download(&url, MAX_PLUGIN_BYTES))
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| retry(&e))?;
         let hash = sha256_hex(&bytes);
         if !hash.eq_ignore_ascii_case(&entry.sha256) {
-            return Err(format!("download does not match the signed hash ({hash})"));
+            return Err(InstallError::Reject(format!(
+                "download does not match the signed hash ({hash})"
+            )));
         }
-        let code = String::from_utf8(bytes).map_err(|_| "not UTF-8 text".to_owned())?;
+        let code =
+            String::from_utf8(bytes).map_err(|_| InstallError::Reject("not UTF-8 text".into()))?;
 
         let mut options = self.options.clone();
         options.config = entry.settings.config.clone();
         options.domains = entry.settings.domains.clone();
         let brick = PluginBrick::load(code.clone(), options)
             .await
-            .map_err(|e| format!("does not load: {e}"))?;
+            .map_err(|e| match e {
+                // A busy device can be slow to start a brick; try again later.
+                PluginError::Timeout(_) => InstallError::Retry(format!("does not load: {e}")),
+                e => InstallError::Reject(format!("does not load: {e}")),
+            })?;
         let meta = brick.meta();
         if meta.id != entry.id || meta.version != entry.version {
-            return Err(format!(
+            return Err(InstallError::Reject(format!(
                 "file is {} {}, but the manifest says {} {}",
                 meta.id, meta.version, entry.id, entry.version
-            ));
+            )));
         }
 
         let path = self.dir.join(format!("{}.js", entry.id));
         let previous = if path.exists() {
             let keep = self.dir.join(PREVIOUS_DIR).join(format!("{}.js", entry.id));
-            let old = std::fs::read(&path).map_err(|e| e.to_string())?;
-            write_atomic(&keep, &old).map_err(|e| e.to_string())?;
+            let old = std::fs::read(&path).map_err(|e| retry(&e))?;
+            write_atomic(&keep, &old).map_err(|e| retry(&e))?;
             Some(
                 current
                     .map(|c| c.version.clone())
@@ -200,7 +214,7 @@ impl Updater {
         } else {
             None
         };
-        write_atomic(&path, code.as_bytes()).map_err(|e| e.to_string())?;
+        write_atomic(&path, code.as_bytes()).map_err(|e| retry(&e))?;
         Ok(InstalledPlugin {
             version: entry.version.clone(),
             previous,
@@ -214,6 +228,15 @@ impl Updater {
     pub fn rollback(&self, id: &str) -> Result<String, UpdateError> {
         rollback_in(&self.dir, id)
     }
+}
+
+/// Why a brick could not be installed.
+enum InstallError {
+    /// A network, timeout or disk problem: try again on the next check.
+    Retry(String),
+    /// The file itself is bad (wrong hash, does not load, wrong id or
+    /// version): never try this version again.
+    Reject(String),
 }
 
 fn rollback_in(dir: &Path, id: &str) -> Result<String, UpdateError> {
@@ -289,9 +312,7 @@ pub async fn load_installed(
 /// Fetch a URL, refusing plain http except to this machine, and bodies
 /// larger than `limit`.
 fn download(url: &str, limit: u64) -> Result<Vec<u8>, UpdateError> {
-    let loopback = ["http://127.0.0.1", "http://localhost", "http://[::1]"]
-        .iter()
-        .any(|prefix| url.starts_with(prefix));
+    let loopback = is_loopback_http(url);
     if !url.starts_with("https://") && !loopback {
         return Err(UpdateError::Network(format!(
             "only https is allowed: {url}"
@@ -316,6 +337,30 @@ fn download(url: &str, limit: u64) -> Result<Vec<u8>, UpdateError> {
     Ok(bytes)
 }
 
+/// Whether `url` is plain http to this machine. The host must match
+/// exactly, so `http://localhost.example.com` is not loopback.
+fn is_loopback_http(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    // Userinfo would hide the real host: `http://localhost@evil.com`.
+    if authority.contains('@') {
+        return false;
+    }
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => match v6.split_once(']') {
+            Some((host, port)) if port.is_empty() || port.starts_with(':') => host,
+            _ => return false,
+        },
+        None => authority.split(':').next().unwrap_or_default(),
+    };
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "::1"
+    )
+}
+
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, UpdateError> + Send + 'static,
 ) -> Result<T, UpdateError> {
@@ -328,4 +373,32 @@ fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_real_loopback_hosts_may_use_http() {
+        for url in [
+            "http://127.0.0.1:8080/manifest.json",
+            "http://localhost/x",
+            "http://LOCALHOST:1",
+            "http://[::1]:9000/x",
+            "http://localhost",
+        ] {
+            assert!(is_loopback_http(url), "{url}");
+        }
+        for url in [
+            "http://localhost.evil.com/x",
+            "http://127.0.0.1.evil.com/",
+            "http://localhost@evil.com/",
+            "http://[::1].evil.com/",
+            "http://evil.com/?localhost",
+            "https://localhost/",
+        ] {
+            assert!(!is_loopback_http(url), "{url}");
+        }
+    }
 }

@@ -285,6 +285,10 @@ pub struct Veena {
     player: Player,
     plugins_dir: PathBuf,
     plugins: Mutex<Vec<PluginInfo>>,
+    /// Held while bricks are updated or (re)loaded, so a slow load that
+    /// started earlier never puts back bricks an update just replaced, and
+    /// two update checks never install at once.
+    plugins_busy: Mutex<()>,
     /// Source names by track (kind, id), to label tracks in the queue.
     sources: Mutex<std::collections::HashMap<(String, String), String>>,
     /// Liked songs, history and playlists.
@@ -348,6 +352,7 @@ impl Veena {
             player,
             plugins_dir,
             plugins: Mutex::default(),
+            plugins_busy: Mutex::default(),
             sources: Mutex::default(),
             library,
             cache,
@@ -380,47 +385,8 @@ impl Veena {
 
     /// (Re)load every brick from the plugin folder.
     pub fn reload_plugins(&self) {
-        let loaded = self.runtime.block_on(veena_updater::load_installed(
-            &self.plugins_dir,
-            &Options::default(),
-        ));
-        let mut infos = Vec::new();
-        let mut lyrics = Vec::new();
-        for (path, plugin) in loaded.unwrap_or_default() {
-            match plugin {
-                Ok(plugin) => {
-                    let meta = plugin.meta();
-                    infos.push(PluginInfo {
-                        id: meta.id.clone(),
-                        name: meta.name.clone(),
-                        version: meta.version.clone(),
-                        search: plugin.is_catalog(),
-                        audio_links: plugin.is_resolver(),
-                        error: None,
-                    });
-                    let plugin = Arc::new(plugin);
-                    if plugin.is_lyrics() {
-                        lyrics.push(plugin.clone());
-                    }
-                    plugin.install(&self.registry);
-                }
-                Err(e) => infos.push(PluginInfo {
-                    id: path
-                        .file_stem()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned(),
-                    name: String::new(),
-                    version: String::new(),
-                    search: false,
-                    audio_links: false,
-                    error: Some(e.to_string()),
-                }),
-            }
-        }
-        *self.plugins.lock().unwrap() = infos;
-        lyrics.sort_by_key(|b| std::cmp::Reverse(b.meta().priority));
-        *self.lyric_bricks.lock().unwrap() = lyrics;
+        let _busy = self.plugins_busy.lock().unwrap_or_else(|e| e.into_inner());
+        self.load_plugins();
     }
 
     /// Lyrics for a song from the lyrics bricks, best first; `None` if no
@@ -434,6 +400,7 @@ impl Veena {
         let bricks = self.lyric_bricks.lock().unwrap().clone();
         let track = from_info(&track);
         let mut found = None;
+        let mut failed = false;
         for brick in bricks {
             match self.runtime.block_on(brick.lyrics(&track)) {
                 Ok(Some(lyrics)) => {
@@ -461,8 +428,16 @@ impl Veena {
                     break;
                 }
                 Ok(None) => {}
-                Err(e) => log::info!("lyrics from {}: {e}", brick.meta().name),
+                Err(e) => {
+                    failed = true;
+                    log::info!("lyrics from {}: {e}", brick.meta().name);
+                }
             }
+        }
+        // "None found" is only certain when every brick answered; after an
+        // error (offline, a timeout) ask again next time.
+        if found.is_none() && failed {
+            return None;
         }
         let mut cache = self.lyrics_cache.lock().unwrap();
         if cache.len() > 200 {
@@ -984,12 +959,16 @@ impl Veena {
     ) -> Result<String, VeenaError> {
         let updater = veena_updater::Updater::new(&self.plugins_dir, &public_key, manifest_url)
             .map_err(VeenaError::new)?;
+        // Let the first load finish (without holding up the app's start for
+        // a download), then keep loads and other checks out until done.
+        self.wait_for_plugins();
+        let _busy = self.plugins_busy.lock().unwrap_or_else(|e| e.into_inner());
         let report = self
             .runtime
             .block_on(updater.check())
             .map_err(VeenaError::new)?;
         if !report.installed.is_empty() || !report.settings_changed.is_empty() {
-            self.reload_plugins();
+            self.load_plugins();
         }
         let mut lines: Vec<String> = report
             .installed
@@ -1011,6 +990,52 @@ impl Veena {
 }
 
 impl Veena {
+    /// Load every brick from the plugin folder. The caller holds
+    /// `plugins_busy`.
+    fn load_plugins(&self) {
+        let loaded = self.runtime.block_on(veena_updater::load_installed(
+            &self.plugins_dir,
+            &Options::default(),
+        ));
+        let mut infos = Vec::new();
+        let mut lyrics = Vec::new();
+        for (path, plugin) in loaded.unwrap_or_default() {
+            match plugin {
+                Ok(plugin) => {
+                    let meta = plugin.meta();
+                    infos.push(PluginInfo {
+                        id: meta.id.clone(),
+                        name: meta.name.clone(),
+                        version: meta.version.clone(),
+                        search: plugin.is_catalog(),
+                        audio_links: plugin.is_resolver(),
+                        error: None,
+                    });
+                    let plugin = Arc::new(plugin);
+                    if plugin.is_lyrics() {
+                        lyrics.push(plugin.clone());
+                    }
+                    plugin.install(&self.registry);
+                }
+                Err(e) => infos.push(PluginInfo {
+                    id: path
+                        .file_stem()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
+                    name: String::new(),
+                    version: String::new(),
+                    search: false,
+                    audio_links: false,
+                    error: Some(e.to_string()),
+                }),
+            }
+        }
+        *self.plugins.lock().unwrap() = infos;
+        lyrics.sort_by_key(|b| std::cmp::Reverse(b.meta().priority));
+        *self.lyric_bricks.lock().unwrap() = lyrics;
+    }
+
     /// Ask catalogs in turn, `source` first, for a page of songs; the first
     /// that finds any wins.
     fn browse<F, Fut>(&self, source: &str, ask: F) -> Result<Vec<TrackInfo>, VeenaError>
@@ -1466,7 +1491,14 @@ pub fn install_bundled_bricks(dir: String, bricks: Vec<BundledBrick>) -> Result<
                 continue;
             }
             // The app ships a newer one: it becomes the installed version.
-            installed.version = bundled;
+            // Settings delivered for the downloaded version, and the copy
+            // kept to roll back to, belong to code that is now gone.
+            *installed = veena_updater::InstalledPlugin {
+                version: bundled,
+                rejected: std::mem::take(&mut installed.rejected),
+                ..Default::default()
+            };
+            let _ = std::fs::remove_file(dir.join(".previous").join(&brick.name));
             state_changed = true;
         } else if !bundled.is_empty() {
             // Recorded, so an update check never swaps it for an older one.
@@ -1563,10 +1595,12 @@ mod tests {
         // A downloaded 1.2.0 is kept over a bundled 1.1.0...
         std::fs::write(
             dir.join("state.json"),
-            r#"{"plugins":{"music":{"version":"1.2.0"}}}"#,
+            r#"{"plugins":{"music":{"version":"1.2.0","previous":"1.0.0","config":{"a":1},"domains":["old.example"],"rejected":["1.1.5"]}}}"#,
         )
         .unwrap();
         std::fs::write(dir.join("music.js"), "downloaded").unwrap();
+        std::fs::create_dir_all(dir.join(".previous")).unwrap();
+        std::fs::write(dir.join(".previous/music.js"), "1.0.0").unwrap();
         std::fs::write(dir.join("old.js"), "gone").unwrap();
         let path = dir.display().to_string();
         install_bundled_bricks(path.clone(), vec![brick("1.1.0")]).unwrap();
@@ -1584,6 +1618,13 @@ mod tests {
         );
         let state = veena_updater::State::load(&dir).unwrap();
         assert_eq!(state.plugins["music"].version, "1.3.0");
+        // Settings and the rollback copy of the download do not carry over
+        // to the bundled code; versions that failed stay refused.
+        let music = &state.plugins["music"];
+        assert_eq!(music.settings, veena_updater::PluginSettings::default());
+        assert_eq!(music.previous, None);
+        assert_eq!(music.rejected, ["1.1.5"]);
+        assert!(!dir.join(".previous/music.js").exists());
         // A brick new to this device is recorded too, so an update check
         // never replaces it with an older published one.
         let fresh = dir.join("fresh");
@@ -1821,6 +1862,43 @@ mod tests {
             .album_tracks("Hits".into(), None, "nobody".into())
             .unwrap();
         assert_eq!(songs[0].title, "Hits / unknown");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lyrics_after_an_error_are_asked_for_again() {
+        let dir = std::env::temp_dir().join(format!("veena-lyrics-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("plugins")).unwrap();
+        // Fails the first time (as when offline), finds lyrics the second.
+        std::fs::write(
+            dir.join("plugins/words.js"),
+            "export const meta = { id: \"words\", name: \"Words\", version: \"1.0.0\", api: 1 };\n\
+             export function lyrics(track) {\n\
+               if (!veena.cache.get(\"tried\")) { veena.cache.set(\"tried\", \"1\"); throw new Error(\"offline\"); }\n\
+               return { lines: [{ text: \"la la\" }] };\n\
+             }",
+        )
+        .unwrap();
+        let Ok(veena) = Veena::new(
+            dir.to_string_lossy().into(),
+            dir.join("cache").to_string_lossy().into(),
+        ) else {
+            return;
+        };
+        let song = TrackInfo {
+            kind: "youtube".into(),
+            id: "x".into(),
+            title: "Song".into(),
+            artist: None,
+            album: None,
+            duration_ms: None,
+            artwork: None,
+            source: String::new(),
+        };
+        assert!(veena.lyrics(song.clone()).is_none());
+        let found = veena.lyrics(song).expect("asked again after the error");
+        assert_eq!(found.lines[0].text, "la la");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

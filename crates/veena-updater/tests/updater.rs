@@ -348,3 +348,53 @@ async fn broken_installed_brick_rolls_back_automatically() {
             .contains(&"1.1.0".to_string())
     );
 }
+
+#[tokio::test]
+async fn network_failures_are_retried_but_bad_files_are_not() {
+    let host = Host::new();
+    let dir = temp_dir("retry");
+    let updater = host.updater(&dir);
+    host.publish(
+        1,
+        &[(
+            "demo",
+            "1.0.0",
+            &plugin("demo", "1.0.0", "one"),
+            PluginSettings::default(),
+        )],
+    );
+    // The file is missing (404): a server problem, not a bad brick.
+    let file = host
+        .files
+        .lock()
+        .unwrap()
+        .remove("/files/demo-1.0.0.js")
+        .unwrap();
+    let report = updater.check().await.unwrap();
+    assert_eq!(report.failed.len(), 1, "{report:?}");
+    assert!(!State::load(&dir).unwrap().plugins.contains_key("demo"));
+
+    // Once the file is back, the same version installs.
+    host.put("/files/demo-1.0.0.js", file);
+    let report = updater.check().await.unwrap();
+    assert_eq!(
+        report.installed,
+        vec![("demo".into(), None, "1.0.0".into())]
+    );
+
+    // A file that does not match its hash is rejected for good.
+    host.publish(
+        2,
+        &[(
+            "demo",
+            "1.1.0",
+            &plugin("demo", "1.1.0", "two"),
+            PluginSettings::default(),
+        )],
+    );
+    host.put("/files/demo-1.1.0.js", plugin("demo", "1.1.0", "evil"));
+    assert_eq!(updater.check().await.unwrap().failed.len(), 1);
+    let state = State::load(&dir).unwrap();
+    assert_eq!(state.plugins["demo"].version, "1.0.0");
+    assert_eq!(state.plugins["demo"].rejected, ["1.1.0"]);
+}

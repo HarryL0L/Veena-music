@@ -8,7 +8,7 @@
 export const meta = {
   id: "youtube-videos",
   name: "YouTube videos",
-  version: "1.0.0",
+  version: "1.0.1",
   api: 1,
   kinds: ["youtube"],
   domains: ["youtube.com"],
@@ -86,7 +86,9 @@ async function getSession() {
   } catch (e) {
     veena.log(`using fallback client version: ${e}`);
   }
-  veena.cache.set("session", JSON.stringify(session), SESSION_CACHE_SECONDS);
+  // Without a visitor id (offline, or an unexpected page), try again soon
+  // rather than going on without one for hours.
+  veena.cache.set("session", JSON.stringify(session), session.visitorData ? SESSION_CACHE_SECONDS : 60);
   return session;
 }
 

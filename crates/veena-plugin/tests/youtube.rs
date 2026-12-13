@@ -109,6 +109,12 @@ fn respond(request: &Request, seen: &Mutex<Seen>, base: &str) -> (&'static str, 
             r#"<html><script>ytcfg.set({"INNERTUBE_CLIENT_VERSION":"1.20990101.00.00","VISITOR_DATA":"VIS123"});</script></html>"#.into(),
         ),
         ("POST", "/youtubei/v1/search")
+            if request.body.contains("\"clientName\":\"WEB\"")
+                && request.body.contains("Unsearchable") =>
+        {
+            ("application/json", "<html>not JSON</html>".into())
+        }
+        ("POST", "/youtubei/v1/search")
             if request.body.contains("\"clientName\":\"WEB\"") =>
         {
             // Ordinary video search: a tutorial, wrong lengths, and the
@@ -793,4 +799,10 @@ async fn tv_brick_falls_back_to_an_ordinary_upload() {
         .unwrap();
     let error = strict.resolve(&track).await.unwrap_err().to_string();
     assert!(error.contains("past the first megabyte"), "{error}");
+
+    // A failed video search adds to the reasons instead of hiding them.
+    track.title = "Unsearchable".into();
+    let error = tv.resolve(&track).await.unwrap_err().to_string();
+    assert!(error.contains("past the first megabyte"), "{error}");
+    assert!(error.contains("video search:"), "{error}");
 }

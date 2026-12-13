@@ -419,6 +419,55 @@ async fn host_api_is_read_only() {
     assert_eq!(plugin.search("").await.unwrap(), vec![]);
 }
 
+/// Native code that would recurse past the thread's stack, or numbers
+/// out of range for a `Duration`, are errors or ignored, never a crash.
+#[tokio::test]
+async fn runaway_values_do_not_crash() {
+    let code = format!(
+        r#"{}
+        const deep = (n) => {{ const root = []; let at = root; for (let i = 0; i < n; i++) {{ const next = []; at.push(next); at = next; }} return root; }};
+        export function search(q) {{
+          if (q === "return-deep") return [{{ id: "a", title: "t", extra: deep(200000) }}];
+          if (q === "stringify-deep") return [{{ id: "a", title: JSON.stringify(deep(200000)) }}];
+          if (q === "sparse") return [{{ id: "a", title: "t", extra: new Array(2 ** 32 - 1) }}];
+          if (q === "cycle") {{ const o = {{ id: "a", title: "t" }}; o.self = o; return [o]; }}
+          if (q === "durations") {{
+            veena.cache.set("a", "1", 1e300);
+            veena.cache.set("b", "2", 1e19);
+            return [1e30, -5, 1.5e3].map((ms) => ({{ id: String(ms), title: veena.cache.get("a") + veena.cache.get("b"), durationMs: ms }}));
+          }}
+          return [{{
+            id: JSON.stringify(deep(3), (k, v) => (Array.isArray(v) && v.length === 0 ? "leaf" : v)),
+            title: JSON.stringify({{ b: 1, a: [1, {{ b: 2, c: 3 }}] }}, ["a", "b"]),
+            artist: JSON.stringify(deep(500)).length + "",
+            extra: deep(500),
+          }}];
+        }}"#,
+        meta("")
+    );
+    let plugin = load(&code).await.unwrap();
+    for (query, expected) in [
+        ("return-deep", "nested more than"),
+        ("stringify-deep", "nested more than"),
+        ("sparse", "more than"),
+        ("cycle", "cyclic"),
+    ] {
+        let error = plugin.search(query).await.unwrap_err().to_string();
+        assert!(error.contains(expected), "{query}: {error}");
+    }
+
+    let tracks = plugin.search("durations").await.unwrap();
+    let durations: Vec<_> = tracks.iter().map(|t| t.duration).collect();
+    assert_eq!(durations, [None, None, Some(Duration::from_millis(1500))]);
+    assert_eq!(tracks[0].title, "12");
+
+    // Ordinary values, replacers and moderately deep data still work.
+    let tracks = plugin.search("").await.unwrap();
+    assert_eq!(tracks[0].id.id, r#"[[["leaf"]]]"#);
+    assert_eq!(tracks[0].title, r#"{"a":[1,{"b":2}],"b":1}"#);
+    assert_eq!(tracks[0].artist.as_deref(), Some("1002"));
+}
+
 #[tokio::test]
 async fn single_slot_bricks_and_kinds() {
     // A search-only brick labels its tracks with a content kind...

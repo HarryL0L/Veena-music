@@ -71,7 +71,7 @@ pub fn pick(candidates: Vec<Track>, seed: &Track, queue: &[Track], taste: &Taste
         *artist_score.entry(first_artist(&artist)).or_default() -= skip.count as f32;
     }
 
-    let seed_title = seed.title.to_lowercase();
+    let seed_title = normalize(&seed.title);
     // A place or two lower in a long list shouldn't outweigh taste.
     let total = candidates.len().max(25) as f32;
     let mut scored: Vec<(f32, Track)> = Vec::new();
@@ -89,10 +89,11 @@ pub fn pick(candidates: Vec<Track>, seed: &Track, queue: &[Track], taste: &Taste
             .copied()
             .unwrap_or_default()
             .clamp(-6.0, 6.0);
-        let title = track.title.to_lowercase();
+        let title = normalize(&track.title);
         if ODD_VERSIONS
             .iter()
-            .any(|w| title.contains(w) && !seed_title.contains(w))
+            .map(|w| normalize(w))
+            .any(|w| has_words(&title, &w) && !has_words(&seed_title, &w))
         {
             score -= 8.0;
         }
@@ -136,6 +137,12 @@ fn normalize(text: &str) -> String {
     out
 }
 
+/// Whether normalized `text` contains the normalized `words` as whole
+/// words: "loop" is in "1 hour loop" but not in "loophole".
+fn has_words(text: &str, words: &str) -> bool {
+    format!(" {text} ").contains(&format!(" {words} "))
+}
+
 /// The main artist, without "Official", "VEVO", "- Topic" and the like.
 fn first_artist(artist: &str) -> String {
     let main = artist.split(',').next().unwrap_or_default();
@@ -174,9 +181,14 @@ fn song_key(track: &Track) -> String {
         }
     }
     let plain = plain.split(['|', '•']).next().unwrap_or_default();
-    let plain = plain.split(" ft").next().unwrap_or(plain);
-    let plain = plain.split(" feat").next().unwrap_or(plain);
-    normalize(plain)
+    // Without "ft. Guest" or "feat. Guest", but keeping "Birds of a Feather".
+    let words: Vec<&str> = plain.split(|c: char| !c.is_alphanumeric()).collect();
+    let end = words
+        .iter()
+        .skip(1)
+        .position(|w| matches!(w.to_lowercase().as_str(), "ft" | "feat" | "featuring"))
+        .map_or(words.len(), |i| i + 1);
+    normalize(&words[..end].join(" "))
 }
 
 #[cfg(test)]
@@ -298,6 +310,33 @@ mod tests {
         let b = song("b", "Eye of the Tiger", "Survivor");
         assert_eq!(artist_key(&a), artist_key(&b));
         assert_eq!(song_key(&a), song_key(&b));
+    }
+
+    #[test]
+    fn matches_whole_words_only() {
+        // "Discover", "Recovery" and "Loophole" are not covers or loops.
+        let seed = song("s", "Song", "Someone");
+        let picks = pick(
+            vec![
+                song("c", "Jump (cover)", "Someone Else"),
+                song("d", "Discover", "Band"),
+                song("r", "Recovery", "Other"),
+                song("l", "Loophole", "Third"),
+            ],
+            &seed,
+            std::slice::from_ref(&seed),
+            &NO_TASTE,
+        );
+        let ids: Vec<_> = picks.iter().map(|t| t.id.id.as_str()).collect();
+        assert_eq!(ids, ["d", "r", "l", "c"]);
+
+        let key = |title: &str| song_key(&song("x", title, "A"));
+        assert_eq!(key("birds of a feather"), "birds of a feather");
+        assert_eq!(key("Birds of a Feather"), "birds of a feather");
+        assert_eq!(key("Song ft. Guest"), "song");
+        assert_eq!(key("Song (feat. Guest)"), "song");
+        assert_eq!(key("Song Feat. Guest"), "song");
+        assert_eq!(key("Lo-Fi Song featuring Guest"), "lo fi song");
     }
 
     #[test]
