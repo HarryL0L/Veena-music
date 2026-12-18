@@ -10,4 +10,4 @@ publish = false
 veena-core = { path = "../veena-core" }
 async-trait = "0.1.92"
 lofty = "0.24.0"
-walkdir = "2.5.0"
+walkdir = "3.1.1"
